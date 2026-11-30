@@ -139,6 +139,14 @@ init({AggregateType, AggId, StoreContext, Opts}) ->
         },
         1
     ),
+    case State#state.sequence of
+        0 ->
+            logger:info("Started aggregate ~p with an empty stream", [{AggregateType, AggId}]);
+        ReplayedSequence ->
+            logger:info("Rehydrated aggregate ~p at sequence ~p", [
+                {AggregateType, AggId}, ReplayedSequence
+            ])
+    end,
     {ok, State#state{timer_ref = install_passivation(Timeout, undefined)}}.
 
 -doc "Load the starting domain state and its sequence before replay.".
@@ -225,7 +233,10 @@ handle_cast(Command, State) ->
 terminate(_Reason, _State) ->
     ok.
 
-handle_info(passivate, State) ->
+handle_info(
+    passivate, #state{aggregate_type = Type, aggregate_id = Id, sequence = Sequence} = State
+) ->
+    logger:info("Passivating aggregate ~p at sequence ~p", [{Type, Id}, Sequence]),
     {stop, normal, State};
 handle_info(_Info, State) ->
     {noreply, State}.
@@ -257,7 +268,14 @@ install_passivation(Timeout, TimerRef) ->
     {ok | {error, term()}, state()}.
 dispatch_command(Command, State) ->
     Timer = install_passivation(State#state.timeout, State#state.timer_ref),
-    process_command(Command, State#state{timer_ref = Timer}).
+    case process_command(Command, State#state{timer_ref = Timer}) of
+        {{error, Reason}, _} = Rejected ->
+            StreamId = {State#state.aggregate_type, State#state.aggregate_id},
+            logger:info("Command failed for aggregate ~p: ~p", [StreamId, Reason]),
+            Rejected;
+        Succeeded ->
+            Succeeded
+    end.
 
 -spec process_command(es_contract_command:t(), state()) ->
     {ok | {error, term()}, state()}.

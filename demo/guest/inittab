@@ -1,0 +1,5 @@
+::sysinit:/usr/lib/kw/rc
+::sysinit:/usr/lib/kw/welcome
+hvc0::respawn:/usr/bin/kwbox tty login
+::respawn:/usr/bin/kwbox tty serve
+::shutdown:/usr/lib/kw/shutdown

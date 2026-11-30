@@ -1,0 +1,5 @@
+#!/run/kw-lower/bin/busybox sh
+set -eu
+
+# The upstream base has already mounted /dev, /proc, /sys, /run and /tmp.
+exec /run/kw-lower/bin/busybox init

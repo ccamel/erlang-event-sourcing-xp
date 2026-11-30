@@ -1,0 +1,29 @@
+#!/bin/sh
+set -eu
+
+cd /opt/es-xp
+export ERL_LIBS=$PWD/lib
+export ERL_FLAGS="-enable-feature all"
+# The stock Debian wx driver renders through the relay's rootless Xwayland.
+export GDK_BACKEND=x11 DISPLAY=:1
+cat <<'EOF'
+This is Erlang/OTP inside unkernel's Linux guest. Try:
+
+  D = fun(T, A) -> es_kernel:dispatch(es_contract_command:new(
+        bank_account, T, <<"demo">>, 0, #{}, #{amount => A})) end.
+  D(deposit, 100).
+  D(withdraw, 10).
+  D(withdraw, 1000).
+  es_xp_balance_view:balance(<<"demo">>).
+
+Watch Live Logs, or inspect es_kernel in Observer. The aggregate expires
+after five idle seconds; dispatch again to see it rehydrate from ETS.
+
+EOF
+exec erl +S 1:1 +SDcpu 1 +SDio 1 +A 1 -config sys -eval '
+    {ok, _} = application:ensure_all_started(es_xp),
+    logger:notice("es_xp started with the ETS event and snapshot stores"),
+    case observer:start() of
+        ok -> ok;
+        {error, Reason} -> logger:error("Observer could not start: ~p", [Reason])
+    end.'

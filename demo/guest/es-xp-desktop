@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+
+if [ "${1:-}" != --wayland ]; then
+    exec /usr/lib/kw/bin/wland "$0" --wayland
+fi
+
+# Both terminals and Observer belong to the same guest; only the shell starts BEAM.
+touch /tmp/es-xp.log
+foot --app-id=es-xp-logs --title='Live Logs' -- tail -n +1 -F /tmp/es-xp.log &
+exec foot --app-id=es-xp-shell --title='Erlang Shell' -- /usr/local/bin/es-xp-shell

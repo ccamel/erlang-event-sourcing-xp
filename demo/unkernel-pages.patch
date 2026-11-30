@@ -1,0 +1,227 @@
+--- a/web/index.html
++++ b/web/index.html
+@@ -11,22 +11,11 @@
+ <meta name="mobile-web-app-capable" content="yes">
+ <!-- Not black-translucent: iOS 26+ then gives the page a viewport short of the screen by the status bar and leaves a black band at the bottom (WebKit bug 301108). An opaque bar in the theme's colour instead: black, or default (white) in the light theme (the script below and src/ui.ts showTheme()). -->
+ <meta name="apple-mobile-web-app-status-bar-style" content="black">
+-<meta name="apple-mobile-web-app-title" content="unkernel">
++<meta name="apple-mobile-web-app-title" content="Event Sourcing">
+ <meta name="color-scheme" content="dark">
+-<title>unkernel</title>
+-<meta name="description" content="A real Linux kernel, compiled to WebAssembly. It boots to a shell in less than a second.">
+-<meta property="og:type" content="website">
+-<meta property="og:site_name" content="unkernel">
+-<meta property="og:title" content="unkernel: real Linux, in your browser">
+-<meta property="og:description" content="A real Linux kernel, compiled to WebAssembly. It boots to a shell in less than a second.">
+-<meta property="og:url" content="https://unkernel.dev/">
+-<meta property="og:image" content="https://unkernel.dev/og.png">
+-<meta property="og:image:width" content="1200">
+-<meta property="og:image:height" content="630">
+-<meta property="og:image:alt" content="unkernel: real Linux in your browser. ARM64, Debian or Alpine, up to 16 CPUs, and your tools.">
++<title>Erlang Event Sourcing · unkernel</title>
++<meta name="description" content="Explore a real Erlang/OTP system in Linux, running entirely in your browser with unkernel.">
+ <meta name="twitter:card" content="summary_large_image">
+-<!-- For agents: this site's llms.txt (public/llms.txt), which points to the docs. -->
+-<link rel="alternate" type="text/markdown" href="/llms.txt" title="llms.txt">
+ <link rel="stylesheet" href="/src/style.css">
+ <style>
+ /* The first paint is the desktop itself (the markup in #root below, which
+@@ -174,8 +163,6 @@
+ <link rel="icon" type="image/svg+xml" href="../assets/logo.svg">
+ <!-- The home screen icon (iOS takes no SVG here): assets/logo.svg full bleed, inside its border, at 6x. -->
+ <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+-<!-- Installable as an app (public/manifest.webmanifest). -->
+-<link rel="manifest" href="/manifest.webmanifest">
+ </head>
+ <body>
+ <!-- React (src/main.tsx) renders the page here. Until then, and if the page
+--- a/web/vite.config.ts
++++ b/web/vite.config.ts
+@@ -280,7 +280,10 @@
+ 					vk = `new URL(import.meta.ROLLUP_FILE_URL_${ref}, import.meta.url)`;
+ 				}
+ 				const images = dev ? await (devImages ??= rescanImages(s)) : s.distros;
+-				const distros = images.map(({ name, url, size, imageId }) => ({ name, url, size, ...(imageId ? { imageId } : {}) }));
++				const base = this.environment.config.base;
++				const distros = images.map(({ name, url, size, imageId }) => ({
++					name, url: url.startsWith("/") ? base + url.slice(1) : url, size, ...(imageId ? { imageId } : {}),
++				}));
+ 				return [
+ 					`export const kernelUrl = ${up};`,
+ 					`export const kernelSmpUrl = ${smp};`,
+@@ -350,11 +353,8 @@
+ 		tailwindcss(),
+ 		nitro({
+ 			...(wlandPkg ? { buildDir: path.join(wlandLocal, "build"), output: { dir: path.join(wlandLocal, "output") } } : {}),
+-			// The kernel (9 MiB) is sent br/zstd/gzip-encoded by the Node server.
+-			// Every file in the output's public directory is compressed (types
+-			// it does not know count as text), which is why the distro images
+-			// are copied in only afterwards (unkernel:distro-images).
+-			compressPublicAssets: true,
++			preset: "static",
++			prerender: { routes: ["/"], crawlLinks: false },
+ 			// An earlier dev server's links to the images (web/public/distros/,
+ 			// gitignored): never part of a build.
+ 			ignore: ["public/distros/**"],
+--- a/web/src/boot.ts
++++ b/web/src/boot.ts
+@@ -423,6 +423,20 @@
+ 	KW.ready = () => guestReady;
+ 	// ?showcase: the scripted tour of the demos (launcher.ts).
+ 	void guestReady.then(showcaseFromUrl, () => {});
++	if (distro?.name === "debian") void guestReady.then(async (guest) => {
++		try {
++			const app = await guest.spawn("/usr/local/bin/es-xp-desktop");
++			const decoder = new TextDecoder();
++			await app.output.pipeTo(new WritableStream({
++				write: (bytes) => ui.hostLog(`[es-xp] ${decoder.decode(bytes, { stream: true }).trimEnd()}`),
++			}));
++			const exit = await app.ended;
++			if (exit.type !== "exit" || exit.code !== 0) ui.toast("The Erlang desktop stopped. See System → Logs.");
++		} catch (err) {
++			ui.hostLog(`[es-xp] desktop: ${String(err)}`);
++			ui.toast("Could not open the Erlang desktop. See System → Logs.");
++		}
++	}, () => {});
+ 	// Fresh apk indexes, fetched by the page over Wisp and pushed in once user space runs (apk.ts).
+ 	if (cfg.net && alpine) void guestReady.then((vm) => prefetchApkIndexes(vm, { servers: cfg.wisp, log: (m) => ui.log(m, "h") }), () => {});
+ 	// What the base booted (/run/kw-base: the image id, the upper layer), for the
+--- a/web/src/config.ts
++++ b/web/src/config.ts
+@@ -506,8 +506,13 @@
+ 	const url = new URLSearchParams(search);
+ 	const params = new URLSearchParams(saved);
+ 	for (const k of SETTING_NAMES) if (url.has(k)) params.set(k, url.get(k)!);
+-	if (params.get("net") === "0") params.set("wisp", "0");
++	// This Pages deployment is an ephemeral guest, with no external network or proxy.
++	params.set("wisp", "0");
++	params.set("data", "0");
++	params.set("autosuspend", "0");
++	params.set("askleave", "0");
+ 	params.delete("net");
++	if (!params.has("mem")) params.set("mem", "384");
+ 	const coarse = isCoarse();
+ 	const mobileUA = isMobileUA();
+ 	const mobile = coarse || mobileUA;
+--- a/web/src/desktop.ts
++++ b/web/src/desktop.ts
+@@ -122,7 +122,7 @@
+ 	{ id: "16", author: "Paul Jarvis", w: 2500, h: 1667, src: "gkT4FfgHO5o" },
+ ];
+ 
+-export const DEFAULT_PREFS: Prefs = { wallpaper: { kind: "random" }, dim: DIM_DEFAULT, blur: false, last: null };
++export const DEFAULT_PREFS: Prefs = { wallpaper: { kind: "preset", id: "midnight" }, dim: DIM_DEFAULT, blur: false, last: null };
+ 
+ const clamp = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, n));
+ const isStr = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length < 200;
+@@ -140,8 +140,9 @@
+ 	let v: Partial<Record<keyof Prefs, unknown>>;
+ 	try { v = JSON.parse(raw ?? "{}") ?? {}; } catch { return { ...DEFAULT_PREFS }; }
+ 	const w = v.wallpaper as { kind?: unknown; id?: unknown; photo?: unknown } | undefined;
+-	let wallpaper: Wallpaper = { kind: "random" };
+-	if (w?.kind === "default") wallpaper = { kind: "default" };
++	let wallpaper = DEFAULT_PREFS.wallpaper;
++	if (w?.kind === "random") wallpaper = { kind: "random" };
++	else if (w?.kind === "default") wallpaper = { kind: "default" };
+ 	else if (w?.kind === "preset" && PRESETS.some((p) => p.id === w.id)) wallpaper = { kind: "preset", id: w.id as string };
+ 	else if (w?.kind === "photo") { const photo = parsePhoto(w.photo); if (photo) wallpaper = { kind: "photo", photo }; }
+ 	return {
+--- a/web/src/sw.ts
++++ b/web/src/sw.ts
+@@ -10,8 +10,8 @@
+ /** The tab came back after this long: check for a new vm-sw.js again. */
+ const RECHECK_MS = 3600_000;
+ 
+-/** Service workers exist (secure contexts: https, localhost). */
+-export const swSupported = (): boolean => typeof navigator !== "undefined" && "serviceWorker" in navigator && isSecureContext;
++/** Guest web preview is not served by this GitHub Pages project. */
++export const swSupported = (): boolean => false;
+ 
+ let reg: Promise<ServiceWorkerRegistration> | null = null;
+ /** When this page last looked for a new vm-sw.js. */
+--- a/web/src/wayland/host.ts
++++ b/web/src/wayland/host.ts
+@@ -76,6 +76,7 @@
+ import type { AppMeta } from "../apps/types.ts";
+ import { DesktopIcon } from "../components/icons.tsx";
+ import { ui$, type WaylandWindow } from "../store.ts";
++import { CONSOLE_WIN } from "../termtabs.ts";
+ import { DEFAULT_H, DEFAULT_W, snapGeom, wm, wm$, type Edge, type WmState, type WmWindow } from "../wm.ts";
+ import { tileRect, type Snap } from "../wmsnap.ts";
+ import type { Event as WlEvent } from "wland/engine";
+@@ -194,7 +195,9 @@
+ 	function describe(w: ViewWindow): { title: string; meta: AppMeta; sig: string } {
+ 		const appId = w.appId, app = appId ? waylandApp(appId) : undefined;
+ 		// wland names an untitled window by its key.
+-		const title = (w.title && w.title !== w.key ? w.title : "") || app?.title || appId || "Wayland window";
++		const guestTitle = w.title && w.title !== w.key ? w.title : "";
++		const observer = appId === "Erlang" && (guestTitle === "Observer" || guestTitle === "nonode@nohost" || guestTitle.startsWith("Observer - "));
++		const title = observer ? "Observer" : guestTitle || app?.title || appId || "Wayland window";
+ 		if (app) return { title, meta: appMeta(app), sig: `${title}\n${app.id}` };
+ 		if (!appId) return { title, meta: { id: WAYLAND, title, glyph: DesktopIcon }, sig: title };
+ 		const icon = guestIcon(appId);
+@@ -442,6 +445,11 @@
+ 		const own = !w.maximized && !w.fullscreen && elementSize(h.element);
+ 		const size = own ? { w: own.w + c.w, h: own.h + c.h } : { w: DEFAULT_W, h: DEFAULT_H };
+ 		const d = describe(w);
++		const shell = w.appId === "es-xp-shell";
++		const logs = w.appId === "es-xp-logs";
++		const observer = d.title === "Observer";
++		const { area, compact } = wm$.get();
++		const tile = shell ? "tl" : logs ? "bl" : observer ? "right" : null;
+ 		Object.assign(h, {
+ 			open: true, sig: d.sig, deco: w.decorated, max: w.maximized, fs: w.fullscreen, min: w.minimized,
+ 			wmMin: w.minimized, wantMax: w.maximized, fsMax: w.fullscreen && !w.maximized,
+@@ -453,12 +461,14 @@
+ 		});
+ 		wm.open({
+ 			id: h.id, appId: WAYLAND, meta: d.meta, title: d.title, frame: w.decorated ? "normal" : "none", content: h.element,
+-			w: size.w, h: size.h, minW: 1, minH: 1, maximized: w.maximized || w.fullscreen, dockId: `dock-${h.id}`,
++			...size, minW: 1, minH: 1, maximized: w.maximized || w.fullscreen, dockId: `dock-${h.id}`,
+ 			// The app decides (the window stays until it unmaps).
+ 			onClose: () => { wl?.engine.close(h.conn, h.surface); return false; },
+ 			onFocus: () => focused(h), onBlur: blurred, onResize: (sz) => { h.body = sz; wmResized(h, sz); contain(h); },
+ 			onVisible: (visible) => wl?.engine.setVisible(h.conn, h.surface, visible),
+-		}, { focus: !w.minimized });
++		}, { focus: !w.minimized && !logs && (!observer || compact) });
++		if (tile && area.w >= 900 && area.h >= 480) wm.snap(h.id, tile);
++		if (shell) wm.minimize(CONSOLE_WIN);
+ 		if (w.minimized) wm.minimize(h.id);
+ 	}
+ 	/** The app chose its decorations again: the WM window takes the frame or drops it, the element keeping its size. */
+@@ -571,7 +581,12 @@
+ 		mount(win) {
+ 			const h: Hosted = {
+ 				key: win.key, conn: win.conn, surface: win.surface, id: `wl-${win.key}`, element: win.element,
+-				ro: new ResizeObserver(() => { appResized(h); contain(h); }),
++				// Applying an app's size can resize its desktop frame; do it outside observer delivery.
++				ro: new ResizeObserver(() => requestAnimationFrame(() => {
++					if (disposed || !h.open) return;
++					appResized(h);
++					contain(h);
++				})),
+ 				open: false, sig: "", deco: false, max: win.maximized, fs: win.fullscreen, min: win.minimized,
+ 				wmMin: false, wantMax: false, fsMax: false, synced: null, pending: null, tileKey: "",
+ 				g: { x: 0, y: 0, w: 0, h: 0 }, anchorR: false, anchorB: false, drawnMax: false, pos: null, body: null, fit: "?",
+--- a/web/src/components/About.tsx
++++ b/web/src/components/About.tsx
+@@ -48,6 +48,10 @@
+ 				<Row k="commit">{commit ? <A href={`${REPO}/commit/${B.commit}`}>{commit}</A> : "dev"}{B.date && <span className="text-faint">, {day(B.date)}</span>}</Row>
+ 			</dl>
+ 			<p className="mt-4 text-[12px] text-muted">
++				<A href="https://github.com/ccamel/erlang-event-sourcing-xp">Erlang Event Sourcing demo source</A>
++				{" · "}<A href={`${import.meta.env.BASE_URL}guest-notices/`}>guest licenses and source</A>
++			</p>
++			<p className="mt-4 text-[12px] text-muted">
+ 				Built on <A href="https://kernel.org/">Linux</A>, <A href="https://github.com/joelseverin/linux-wasm">linux-wasm</A>,{" "}
+ 				<A href="https://gitlab.freedesktop.org/virgl/virglrenderer">virglrenderer</A>, <A href="https://mesa3d.org/">Mesa</A>,{" "}
+ 				<A href="https://emscripten.org/">Emscripten</A>, <A href="https://github.com/pithings/wland">wland</A>,{" "}
+@@ -55,7 +59,7 @@
+ 			</p>
+ 			<p className="mt-5 border-t border-line pt-3 text-[12px] text-muted">
+ 				Made with <span className="text-fg" aria-label="love">♥</span> by <A href="https://x.com/_pi0_">Pooya Parsa</A> (<A href="https://github.com/pi0">pi0</A>){" "}
+-				<span className="text-faint">· <A href={`${REPO}#-credits`}>full credits</A> · <A href="/licenses.md">licenses</A></span><br />
++				<span className="text-faint">· <A href={`${REPO}#-credits`}>full credits</A> · <A href={`${import.meta.env.BASE_URL}licenses.md`}>licenses</A></span><br />
+ 				sponsored by <A href="https://vercel.com/open-source-program"><span className="inline-flex items-center gap-1"><Triangle size={10} />Vercel</span></A>
+ 			</p>
+ 		</div>

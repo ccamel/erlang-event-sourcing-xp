@@ -2,6 +2,8 @@
 
 > 🧪 Experimenting with Event Sourcing in Erlang using _pure functional_ principles, [gen_server](https://www.erlang.org/doc/apps/stdlib/gen_server.html)-based aggregates, and _pluggable_ Event Store backends.
 
+**[Open the live demo](https://ccamel.github.io/erlang-event-sourcing-xp/)** — boot Linux and use real Erlang/OTP in your browser.
+
 [![erlang](https://img.shields.io/badge/Erlang-white.svg?style=for-the-badge&logo=erlang&logoColor=a90533)](https://www.erlang.org/)
 [![lint-erlang](https://img.shields.io/github/actions/workflow/status/ccamel/erlang-event-sourcing-xp/lint-erlang.yml?label=lint-erlang&style=for-the-badge&logo=github)](https://github.com/ccamel/erlang-event-sourcing-xp/actions/workflows/lint-erlang.yml)
 [![build-erlang](https://img.shields.io/github/actions/workflow/status/ccamel/erlang-event-sourcing-xp/build-erlang.yml?label=build-erlang&style=for-the-badge&logo=github)](https://github.com/ccamel/erlang-event-sourcing-xp/actions/workflows/build-erlang.yml)
@@ -35,6 +37,14 @@ As an **experiment**, this repo won't cover every facet of event sourcing in dep
 ## Let's play
 
 This project is a work in progress, and I welcome any feedback or contributions. If you're interested in [Event Sourcing](https://learn.microsoft.com/en-us/azure/architecture/patterns/event-sourcing), [Erlang/OTP](https://www.erlang.org/), or both, feel free to reach out!
+
+### Live desktop
+
+On the [live desktop](https://ccamel.github.io/erlang-event-sourcing-xp/), **Erlang Shell** starts `es_xp` on ETS, **Live Logs** follows the application's OTP log, and **Observer** inspects that same Erlang node. Try a deposit, let the aggregate idle for five seconds, then dispatch again to see rehydration. In Observer, use **Applications → es_kernel** for the supervision tree and **Table Viewer** for ETS.
+
+The demo needs a browser with WebAssembly JSPI; use current Chrome or Edge on a desktop for the three-window layout. No guest network or persistent disk: reload for a clean session.
+
+### Local Erlang shell
 
 Start the Erlang [shell](https://www.erlang.org/docs/29/man/shell.html) and run the following commands to play with the `es_xp` example application. `es_xp` depends on `es_store_ets` and `es_kernel`, so `application:ensure_all_started(es_xp)` brings up the full stack; commands are dispatched through `es_kernel:dispatch/1`.
 
