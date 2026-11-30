@@ -2,7 +2,9 @@
 
 > 🧪 Experimenting with Event Sourcing in Erlang using _pure functional_ principles, [gen_server](https://www.erlang.org/doc/apps/stdlib/gen_server.html)-based aggregates, and _pluggable_ Event Store backends.
 
-**[Open the live demo](https://ccamel.github.io/erlang-event-sourcing-xp/)** — boot Linux and use real Erlang/OTP in your browser.
+**[Boot the experiment](https://ccamel.github.io/erlang-event-sourcing-xp/)**
+
+A real Linux kernel. A real Erlang node. An interactive shell, live OTP logs, and Observer. All running inside your browser, powered by [unkernel](https://github.com/pithings/unkernel).
 
 [![Powered by unkernel](https://img.shields.io/badge/powered%20by-unkernel-4b6bfb?style=for-the-badge)](https://github.com/pithings/unkernel)
 
@@ -19,9 +21,9 @@
 
 ## About
 
-I'm a big fan of [Erlang/OTP][Erlang] and [Event Sourcing], and I strongly believe that the _Actor Model_ and _Event Sourcing_ are a natural fit. This repository is my way of exploring how these two concepts can work together in practice.
+I've always found something deeply compelling in both [Erlang/OTP][Erlang] and [Event Sourcing]. To me, the _Actor Model_ and _Event Sourcing_ are a natural fit: autonomous processes, immutable facts, and state as a consequence of history.
 
-As an **experiment**, this repo won't cover every facet of event sourcing in depth, but it should provide some insights and spark ideas on the potential of this approach in [Erlang].
+This project is an ongoing exploration of that convergence. A playground for architectural ideas, a place to challenge assumptions, and an excuse to indulge my fondness for [Erlang].
 
 [Erlang]: https://www.erlang.org/
 [Event Sourcing]: https://learn.microsoft.com/en-us/azure/architecture/patterns/event-sourcing
