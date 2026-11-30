@@ -4,6 +4,8 @@
 
 **[Open the live demo](https://ccamel.github.io/erlang-event-sourcing-xp/)** — boot Linux and use real Erlang/OTP in your browser.
 
+[![Powered by unkernel](https://img.shields.io/badge/powered%20by-unkernel-4b6bfb?style=for-the-badge)](https://github.com/pithings/unkernel)
+
 [![erlang](https://img.shields.io/badge/Erlang-white.svg?style=for-the-badge&logo=erlang&logoColor=a90533)](https://www.erlang.org/)
 [![lint-erlang](https://img.shields.io/github/actions/workflow/status/ccamel/erlang-event-sourcing-xp/lint-erlang.yml?label=lint-erlang&style=for-the-badge&logo=github)](https://github.com/ccamel/erlang-event-sourcing-xp/actions/workflows/lint-erlang.yml)
 [![build-erlang](https://img.shields.io/github/actions/workflow/status/ccamel/erlang-event-sourcing-xp/build-erlang.yml?label=build-erlang&style=for-the-badge&logo=github)](https://github.com/ccamel/erlang-event-sourcing-xp/actions/workflows/build-erlang.yml)
