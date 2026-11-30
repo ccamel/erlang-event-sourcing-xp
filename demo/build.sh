@@ -38,8 +38,8 @@ docker build --platform linux/arm64 --file demo/Dockerfile \
     --build-context "relay=$work/relay" --output "type=local,dest=$work/guest" .
 (
     cd "$work/upstream"
-    pnpm install --frozen-lockfile
-    KW_KERNEL="$work/unkernel.wasm" KW_DISTROS="$work/guest" pnpm -C web build "--base=$base"
+    corepack pnpm install --frozen-lockfile
+    KW_KERNEL="$work/unkernel.wasm" KW_DISTROS="$work/guest" corepack pnpm -C web build "--base=$base"
 )
 
 site="$work/upstream/web/.output/public"

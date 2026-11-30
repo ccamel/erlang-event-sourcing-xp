@@ -14,6 +14,14 @@ docker-build:
 docker-up:
     docker compose up --build
 
+# Build the browser playground (requires Docker with linux/arm64 support).
+demo-build:
+    ./demo/build.sh
+
+# Serve the built playground locally and open it in the browser.
+demo-serve port="4179":
+    http-server _build/browser-demo -a 127.0.0.1 -p {{port}} -c-1 -o
+
 # Run all EUnit tests.
 test:
     rebar3 eunit

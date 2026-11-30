@@ -1,5 +1,9 @@
 # erlang-event-sourcing-xp changelog
 
+## Unreleased
+
+- Add `just demo-build` and `just demo-serve` for building and previewing the browser demo locally.
+
 ## [4.0.0](https://github.com/ccamel/erlang-event-sourcing-xp/compare/v3.2.0...v4.0.0) (2026-11-04)
 
 

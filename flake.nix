@@ -30,16 +30,19 @@
             packages = [
               pkgs.actionlint
               pkgs.bash-language-server
+              pkgs.corepack_24
               pkgs.deadnix
               pkgs.beam29Packages.erlang
               pkgs.erlang-language-platform
               pkgs.git
+              pkgs.http-server
               pkgs.just
+              pkgs.libarchive
               pkgs.markdownlint-cli2
               pkgs.marksman
               pkgs.nil
               pkgs.nixfmt
-              pkgs.nodejs_22
+              pkgs.nodejs_24
               rebar3Otp29
               pkgs.statix
               pkgs.uv
