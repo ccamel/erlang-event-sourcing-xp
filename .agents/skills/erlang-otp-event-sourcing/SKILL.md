@@ -25,6 +25,10 @@ description: Implements and reviews Erlang/OTP event-sourced aggregates, process
    - Rebuild aggregate state by folding or replaying event history.
    - Keep storage backends interchangeable by using the repository's storage abstraction rather than backend-specific APIs.
    - Ensure every aggregate or entity process can be reconstructed from its event history.
+   - When changing appends, check atomic expected-sequence comparisons, including empty batches, conflicts, and all-or-nothing publication. Check that concurrent commits cannot expose a later global position before an earlier one.
+   - When changing replay or snapshots, check compatibility with existing persisted events and snapshots, including historical event formats, and verify that replay reconstructs the same state.
+   - When changing projections or checkpoints, check recovery after a crash between a view mutation and checkpoint commit. Delivery is at-least-once; projections must handle redelivery, not assume exactly-once semantics.
+   - Check the affected backends against their documented limits: ETS is ephemeral; the file backend is pedagogical, has no power-loss durability guarantee, and does not support independent VMs sharing a directory. Do not assume transactional or durability guarantees are identical across backends.
 
 5. Update focused tests for observable behavior, including accepted and rejected commands, emitted events, replayed state, and process isolation where the change affects them. Keep tests deterministic and isolated; use the project's in-memory or mock backend when appropriate.
 
