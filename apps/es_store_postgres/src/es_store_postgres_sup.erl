@@ -18,6 +18,6 @@ init([]) ->
                 restart => permanent,
                 shutdown => 5000,
                 type => worker,
-                modules => [es_store_postgres]
+                modules => [es_store_postgres_pool]
             }
         ]}}.

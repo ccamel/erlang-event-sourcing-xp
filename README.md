@@ -195,8 +195,8 @@ volume containing the previous schema. Roll back code and matching data together
 
 Use `es_kernel_store:append(StoreContext, StreamId, ExpectedSequence, Events)`
 for explicit writes. Every backend atomically compares the current stream sequence
-with `ExpectedSequence`, including for empty batches. On mismatch ETS returns
-`{error, {wrong_expected_revision, Expected, Actual}}`; the other stores use
+with `ExpectedSequence`, including for empty batches. On mismatch ETS and
+PostgreSQL return `{error, {wrong_expected_revision, Expected, Actual}}`; the other stores use
 `wrong_expected_sequence`. Neither publishes any part of the batch.
 Successful appends return `{ok, Expected + length(Events)}`.
 Malformed/noncontiguous batches are rejected; there is no unconditional append.
@@ -403,6 +403,27 @@ Before calling `es_store_ets:stop/0` to acknowledge the loss and starting a
 fresh journal, stop the host and discard all external snapshots, read models
 and projection checkpoints, including file-backed ones. Never reuse them
 across journal lifetimes or VM restarts.
+
+#### PostgreSQL transactions and recovery
+
+PostgreSQL supports the same direct reads, batch validation and command
+deduplication as ETS. Each event stores its 128-bit `command_id`; the index
+on `(stream_id, command_id)` is non-unique so a command can emit many events.
+Stop the host and back up the database before switching. Use a fresh journal
+with fresh snapshots and checkpoints. A journal without the command column
+is rejected, not backfilled. PostgreSQL requires stable Erlang values: no
+PIDs, ports, references or functions, including in nested payloads and keys.
+
+The caller borrows an exclusive connection and is the only process that can
+submit `COMMIT`. Publication occurs when PostgreSQL commits. If confirmation
+is lost, `{error, {outcome_unknown, Reason}}` retires the worker; resubmit the
+original command ID, not a new one. Losing the borrower or connection manager
+discards the session but cannot undo a submitted commit. `head/1` acquires
+the same transaction lock as append, then reads the revision in a fresh
+`READ COMMITTED` statement. An abandoned append has therefore either committed
+within that horizon or cannot publish later.
+
+#### File journal
 
 The file backend uses one canonical UTF-8 term journal (`event_log.dat`) for both
 stream and global replay. Each append syncs a complete replacement and atomically
@@ -757,6 +778,11 @@ Connection settings are supplied through `POSTGRES_DB`, `POSTGRES_USER`, and
 ```sh
 just test
 ```
+
+For the PostgreSQL tests set `ES_POSTGRES_TEST=true` and point
+`ES_POSTGRES_TEST_HOST` and `ES_POSTGRES_TEST_PORT` at a disposable PostgreSQL
+service. Its test role must be able to create isolated test databases and
+terminate its own sessions. Do not run fault injection on a live journal.
 
 ## Lint
 

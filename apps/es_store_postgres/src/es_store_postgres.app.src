@@ -4,7 +4,9 @@
     {registered, [es_store_postgres, es_store_postgres_sup]},
     {applications, [kernel, stdlib, epgsql, es_contract]},
     {env, []},
-    {modules, [es_store_postgres, es_store_postgres_app, es_store_postgres_sup]},
+    {modules, [
+        es_store_postgres, es_store_postgres_pool, es_store_postgres_app, es_store_postgres_sup
+    ]},
     {mod, {es_store_postgres_app, []}},
     {licenses, ["BSD 3-Clause"]},
     {links, []}

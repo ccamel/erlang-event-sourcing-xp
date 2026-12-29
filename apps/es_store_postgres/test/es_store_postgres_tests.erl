@@ -10,6 +10,36 @@ postgres_store_test_() ->
             []
     end.
 
+postgres_event_store_test_() ->
+    case os:getenv("ES_POSTGRES_TEST") of
+        "true" ->
+            Driver = #{
+                module => es_store_postgres,
+                reopen => fun reopen/0,
+                gap => fun gap/0,
+                fail => fun fail_insert/1,
+                corrupt => fun corrupt_event/2,
+                interrupt => fun interrupt/2
+            },
+            Cases = [
+                {"post-lock reads see the preceding commit", fun fresh_reads/0},
+                {"head waits after borrower death during COMMIT", fun recovery_barrier/0},
+                {"borrower killed waiting for the journal lock", fun delayed_borrower/0},
+                {"manager killed with an open transaction", fun() -> manager_loss(insert) end},
+                {"manager killed after COMMIT submission", fun() -> manager_loss(commit) end},
+                {"disconnected before COMMIT", fun() -> disconnect(insert) end},
+                {"disconnected during COMMIT", fun() -> disconnect(commit) end},
+                {"COMMIT reply lost after publication", fun lost_ack/0},
+                {"COMMIT rejected by a deferred constraint", fun rejected_commit/0},
+                {"legacy journals are not backfilled", fun incompatible/0},
+                {"unsupported terms and limits", fun representation/0}
+            ],
+            {foreach, fun setup/0, fun teardown/1,
+                es_event_store_cases:test_cases(Driver) ++ Cases};
+        _ ->
+            []
+    end.
+
 postgres_snapshot_store_test_() ->
     case os:getenv("ES_POSTGRES_TEST") of
         "true" ->
@@ -60,21 +90,42 @@ stopped_snapshot_store() ->
     ?assertMatch({error, {storage_failure, _}}, es_store_postgres:load_latest(Stream, 1)),
     ok = es_store_postgres:start().
 
+%% The global log must be empty for every case. Never clear a configured
+%% journal: use the CI login to create a distinct disposable database.
 setup() ->
+    Name = "es_test_" ++ binary_to_list(binary:encode_hex(crypto:strong_rand_bytes(12), lowercase)),
+    admin("CREATE DATABASE " ++ Name ++ " TEMPLATE template0"),
     configure_store(),
-    {ok, _Started} = application:ensure_all_started(es_store_postgres),
-    UniqueId = iolist_to_binary([
-        integer_to_binary(erlang:system_time(microsecond)),
-        $-,
-        integer_to_binary(erlang:unique_integer([positive]))
-    ]),
-    {postgres_store_test, UniqueId}.
+    application:set_env(es_store_postgres, database, Name),
+    try
+        ok = es_store_postgres:start(),
+        {ok, empty} = es_store_postgres:global_head(),
+        Name
+    catch
+        Class:Reason:Stack ->
+            teardown(Name),
+            erlang:raise(Class, Reason, Stack)
+    end.
 
-teardown(_StreamId) ->
-    ok = application:stop(es_store_postgres),
-    unset_store_configuration().
+teardown("es_test_" ++ _ = Name) ->
+    ok = es_store_postgres:stop(),
+    unset_store_configuration(),
+    admin("DROP DATABASE " ++ Name ++ " WITH (FORCE)").
 
-store_contract(StreamId) ->
+admin(Sql) ->
+    {ok, C} = epgsql:connect(connection_options(env("ES_POSTGRES_TEST_DATABASE", "es_xp"))),
+    try
+        {ok, [], []} = epgsql:squery(C, Sql)
+    after
+        epgsql:close(C)
+    end.
+
+reopen() ->
+    ok = es_store_postgres:stop(),
+    es_store_postgres:start().
+
+store_contract(Name) ->
+    StreamId = {postgres_store_test, list_to_binary(Name)},
     Metadata = #{
         correlation_id => <<"postgres-round-trip">>,
         timestamp => <<"business time">>,
@@ -89,18 +140,15 @@ store_contract(StreamId) ->
     Event3 = event(StreamId, 3, <<"archived">>),
     InvalidEvent = event(StreamId, 3, skipped),
     StaleEvent = event(StreamId, 1, stale),
-    ConcurrentStreamId = {postgres_store_test, {concurrent, element(2, StreamId)}},
-    ConcurrentEventA = event(ConcurrentStreamId, 1, concurrent_a),
-    ConcurrentEventB = event(ConcurrentStreamId, 1, concurrent_b),
     [
         ?_assertEqual(ok, es_store_postgres:start()),
         ?_assertEqual({ok, 0}, es_store_postgres:append(StreamId, 0, [])),
         ?_assertEqual(
-            {error, {wrong_expected_sequence, 1, 0}},
+            {error, {wrong_expected_revision, 1, 0}},
             es_store_postgres:append(StreamId, 1, [])
         ),
         ?_assertEqual(
-            {error, invalid_event_envelope},
+            {error, {invalid_batch, invalid_message_fields}},
             es_store_postgres:append(StreamId, 0, [Event1, Unversioned])
         ),
         ?_assertEqual({ok, []}, stored_events(StreamId)),
@@ -112,18 +160,19 @@ store_contract(StreamId) ->
         ?_assertEqual({ok, [Event1]}, stored_events(StreamId)),
         ?_assertEqual({ok, 1}, es_store_postgres:append(StreamId, 1, [])),
         ?_assertEqual(
-            {error, {wrong_expected_sequence, 0, 1}},
+            {error, {wrong_expected_revision, 0, 1}},
             es_store_postgres:append(StreamId, 0, [])
         ),
         ?_assertEqual(
-            {error, invalid_sequence}, es_store_postgres:append(StreamId, 1, [InvalidEvent])
+            {error, {invalid_batch, invalid_sequence}},
+            es_store_postgres:append(StreamId, 1, [InvalidEvent])
         ),
         ?_assertEqual(
-            {error, duplicate_event},
+            {error, {invalid_batch, invalid_sequence}},
             es_store_postgres:append(StreamId, 1, [Event2, Event2])
         ),
         ?_assertEqual(
-            {error, {wrong_expected_sequence, 0, 1}},
+            {error, {wrong_expected_revision, 0, 1}},
             es_store_postgres:append(StreamId, 0, [StaleEvent])
         ),
         ?_assertEqual({ok, [created]}, event_types(StreamId)),
@@ -151,7 +200,6 @@ store_contract(StreamId) ->
         ),
         ?_assertEqual({ok, 3}, es_store_postgres:append(StreamId, 2, [Event3])),
         ?_assertEqual({ok, [created, updated, <<"archived">>]}, event_types(StreamId)),
-        ?_test(concurrent_append_is_atomic(ConcurrentStreamId, ConcurrentEventA, ConcurrentEventB)),
         ?_test(raw_history_survives_reopen({postgres_store_test, {history, element(2, StreamId)}})),
         ?_test(corrupt_rows_are_not_rewritten(StreamId))
     ].
@@ -165,7 +213,6 @@ configure_store() ->
     application:set_env(
         es_store_postgres, port, integer_to_list(env_port("ES_POSTGRES_TEST_PORT", 5432))
     ),
-    application:set_env(es_store_postgres, database, env("ES_POSTGRES_TEST_DATABASE", "es_xp")),
     application:set_env(es_store_postgres, username, env("ES_POSTGRES_TEST_USERNAME", "es_xp")),
     application:set_env(es_store_postgres, password, env("ES_POSTGRES_TEST_PASSWORD", "es_xp")).
 
@@ -188,10 +235,14 @@ env_port(Key, Default) ->
     end.
 
 test_connection_options() ->
+    {ok, Name} = application:get_env(es_store_postgres, database),
+    connection_options(Name).
+
+connection_options(Name) ->
     [
         {host, env("ES_POSTGRES_TEST_HOST", "127.0.0.1")},
         {port, env_port("ES_POSTGRES_TEST_PORT", 5432)},
-        {database, env("ES_POSTGRES_TEST_DATABASE", "es_xp")},
+        {database, Name},
         {username, env("ES_POSTGRES_TEST_USERNAME", "es_xp")},
         {password, env("ES_POSTGRES_TEST_PASSWORD", "es_xp")}
     ].
@@ -338,15 +389,10 @@ raw_history_survives_reopen(StreamId) ->
     ?assertEqual({ok, History}, stored_events(StreamId)),
     ?assertEqual({ok, History}, global_events(StreamId, es_contract_range:new(0, infinity))).
 
-corrupt_rows_are_not_rewritten(StreamId) ->
-    %% Shadow the journal on the store's own session. No malformed row is ever
-    %% visible to other tests, including global readers on another connection.
-    #{connection := Connection} = sys:get_state(es_store_postgres),
-    {ok, _, []} = epgsql:squery(Connection, "BEGIN"),
+corrupt_rows_are_not_rewritten({Type, Name}) ->
+    StreamId = {Type, {corrupt, Name}},
+    {ok, Connection} = epgsql:connect(test_connection_options()),
     try
-        {ok, _, []} = epgsql:squery(
-            Connection, "CREATE TEMP TABLE es_events (LIKE es_events INCLUDING ALL)"
-        ),
         Legacy = #{
             aggregate_type => postgres_store_test,
             stream_id => StreamId,
@@ -372,16 +418,16 @@ corrupt_rows_are_not_rewritten(StreamId) ->
             ]
         )
     after
-        {ok, _, []} = epgsql:squery(Connection, "ROLLBACK")
+        ok = epgsql:close(Connection)
     end.
 
 assert_corrupt_row(Connection, StreamId, Sequence, Bytes) ->
     {ok, 1, _, [{Position}]} = epgsql:equery(
         Connection,
-        "INSERT INTO pg_temp.es_events "
-        "(aggregate_type, event_type, recorded_at, stream_id, sequence, event) "
-        "VALUES ('postgres_store_test', 'created', $1, $2, $1, $3) RETURNING position",
-        [Sequence, term_to_binary(StreamId, [compressed, deterministic]), Bytes]
+        "INSERT INTO es_events "
+        "(aggregate_type, event_type, recorded_at, stream_id, sequence, event, command_id) "
+        "VALUES ('postgres_store_test', 'created', $1, $2, $1, $3, $4) RETURNING position",
+        [Sequence, term_to_binary(StreamId, [compressed, deterministic]), Bytes, <<Sequence:128>>]
     ),
     Fail = fun(_, _, _) -> error(delivered_corrupt_event) end,
     ?assertMatch(
@@ -394,78 +440,397 @@ assert_corrupt_row(Connection, StreamId, Sequence, Bytes) ->
     ),
     ?assertMatch(
         {ok, _, [{Bytes}]},
-        epgsql:equery(Connection, "SELECT event FROM pg_temp.es_events WHERE position = $1", [
+        epgsql:equery(Connection, "SELECT event FROM es_events WHERE position = $1", [
             Position
         ])
     ).
 
-concurrent_append_is_atomic(StreamId, EventA, EventB) ->
-    Results = concurrent_append_results(StreamId, EventA, EventB),
-    ?assertEqual(1, length([ok || {ok, _} <- Results])),
-    ?assertEqual(
-        [{error, {wrong_expected_sequence, 0, 1}}, {ok, 1}],
-        lists:sort(Results)
-    ),
-    ?assertEqual(
-        {ok, 1},
-        es_store_postgres:fold(
-            StreamId,
-            fun(_Event, _Sequence, Count) -> Count + 1 end,
-            0,
-            es_contract_range:new(0, infinity)
+observe(Fun) ->
+    {ok, C} = epgsql:connect(test_connection_options()),
+    try
+        Fun(C)
+    after
+        epgsql:close(C)
+    end.
+
+sql(C, Statement) ->
+    {ok, _, Rows} = epgsql:squery(C, Statement),
+    Rows.
+
+gap() ->
+    observe(fun(C) ->
+        [_] = sql(C, "SELECT nextval(pg_get_serial_sequence('es_events','position'))")
+    end).
+
+corrupt_event(Stream, Seq) ->
+    observe(fun(C) ->
+        {ok, 1} = epgsql:equery(
+            C,
+            "UPDATE es_events SET event = $1 WHERE stream_id = $2 AND sequence = $3",
+            [<<"bad">>, term_to_binary(Stream, [compressed, deterministic]), Seq]
         )
+    end).
+
+fail_insert(Append) ->
+    observe(fun(C) ->
+        [] = sql(C, "ALTER TABLE es_events ADD CONSTRAINT fail_second CHECK (sequence <> 2)"),
+        try
+            Append()
+        after
+            [] = sql(C, "ALTER TABLE es_events DROP CONSTRAINT fail_second")
+        end
+    end).
+
+incompatible() ->
+    S = stream(),
+    E = event(S, 1, created),
+    {ok, 1} = es_store_postgres:append(S, 0, [E]),
+    observe(fun(C) ->
+        [] = sql(C, "ALTER TABLE es_events DROP COLUMN command_id"),
+        ok = reopen(),
+        ?assertMatch(
+            {error, {storage_failure, {incompatible_journal, _}}}, es_store_postgres:head(S)
+        ),
+        {ok, _, [{Bytes}]} = epgsql:equery(C, "SELECT event FROM es_events"),
+        ?assertEqual(E, binary_to_term(Bytes, [safe])),
+        ?assertEqual(
+            [],
+            sql(
+                C,
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_name = 'es_events' AND column_name = 'command_id'"
+            )
+        )
+    end).
+
+representation() ->
+    S = stream(),
+    #{headers := H} = E = event(S, 1, created),
+    Bad = {postgres_store_test, #{nested => [make_ref()]}},
+    ?assertMatch({error, {storage_failure, {encoding_failed, _}}}, es_store_postgres:head(Bad)),
+    ?assertMatch(
+        {error, {storage_failure, {encoding_failed, _}}},
+        es_store_postgres:command_committed(Bad, <<0:128>>)
+    ),
+    lists:foreach(
+        fun(Invalid) ->
+            ?assertMatch(
+                {error, {storage_failure, {encoding_failed, _}}},
+                es_store_postgres:append(S, 0, [Invalid])
+            )
+        end,
+        [
+            E#{headers := H#{recorded_at := 1 bsl 63}},
+            E#{metadata := #{observer => self()}},
+            E#{data := es_contract_event:new(created, 1, #{key => fun stream/0})}
+        ]
+    ),
+    ?assertEqual({ok, empty}, es_store_postgres:global_head()),
+    {ok, 1} = es_store_postgres:append(S, 0, [E]),
+    ?assertEqual({ok, [E]}, es_store_postgres:read_stream(S, {0, 1 bsl 70}, 1 bsl 70)).
+
+stream() -> {postgres_store_test, crypto:strong_rand_bytes(16)}.
+
+%% Only the observer owns these session locks. A deferred constraint trigger
+%% cannot run until PostgreSQL actually receives COMMIT.
+-define(GATE, "441,442").
+-define(JOURNAL, "1211474465,1896208284").
+
+gate(C, insert) ->
+    trigger(C, "BEFORE INSERT ON es_events", "PERFORM pg_advisory_xact_lock(" ?GATE ");");
+gate(C, commit) ->
+    trigger(
+        C,
+        "AFTER INSERT ON es_events DEFERRABLE INITIALLY DEFERRED",
+        "PERFORM pg_advisory_xact_lock(" ?GATE ");"
     ).
 
-concurrent_append_results(StreamId, EventA, EventB) ->
+trigger(C, Clause, Body) ->
+    [] = sql(C, [
+        "CREATE FUNCTION hold_batch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN ",
+        Body,
+        " RETURN NEW; END $$"
+    ]),
+    Kind =
+        case Clause of
+            "BEFORE" ++ _ -> "";
+            _ -> "CONSTRAINT "
+        end,
+    [] = sql(C, [
+        "CREATE ",
+        Kind,
+        "TRIGGER hold_batch ",
+        Clause,
+        " FOR EACH ROW WHEN (NEW.sequence = 1) EXECUTE FUNCTION hold_batch()"
+    ]).
+
+hold(C, Lock) ->
+    [_] = sql(C, ["SELECT pg_advisory_lock(", Lock, ")"]).
+
+unlock(C, Lock) ->
+    [{<<"t">>}] = sql(C, ["SELECT pg_advisory_unlock(", Lock, ")"]).
+
+%% Observe a real server wait, not a timer or a notification just before SQL.
+waiting(C, Lock, Count) ->
+    [Class, Object] = string:split(Lock, ","),
+    Statement = [
+        "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND NOT granted "
+        "AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) "
+        "AND classid = ",
+        Class,
+        " AND objid = ",
+        Object
+    ],
+    await_waiters(C, Statement, Count, erlang:monotonic_time(millisecond) + 3000).
+
+await_waiters(C, Statement, Count, Deadline) ->
+    {ok, _, Rows} = epgsql:equery(C, Statement),
+    case length(Rows) of
+        Count ->
+            [Pid || {Pid} <- Rows];
+        _ ->
+            case erlang:monotonic_time(millisecond) < Deadline of
+                true -> await_waiters(C, Statement, Count, Deadline);
+                false -> error({lock_not_reached, Statement, Count, Rows})
+            end
+    end.
+
+worker(Fun) ->
     Parent = self(),
-    RefA = make_ref(),
-    RefB = make_ref(),
-    PidA = spawn(fun() -> append_from_connection(Parent, RefA, StreamId, EventA) end),
-    PidB = spawn(fun() -> append_from_connection(Parent, RefB, StreamId, EventB) end),
-    await_append_ready(RefA),
-    await_append_ready(RefB),
-    PidA ! {append, RefA},
-    PidB ! {append, RefB},
-    [await_append_result(RefA), await_append_result(RefB)].
+    spawn_monitor(fun() -> Parent ! {result, self(), Fun()} end).
 
-append_from_connection(Parent, Ref, StreamId, Event) ->
-    case epgsql:connect(test_connection_options()) of
-        {ok, Connection} ->
-            try
-                Parent ! {append_ready, Ref},
-                receive
-                    {append, Ref} ->
-                        try
-                            {reply, Result, _State} = es_store_postgres:handle_call(
-                                {append, StreamId, 0, [Event]},
-                                undefined,
-                                #{connection => Connection}
-                            ),
-                            Parent ! {append_result, Ref, Result}
-                        catch
-                            Class:Reason ->
-                                Parent ! {append_connection_error, Ref, {Class, Reason}}
-                        end
-                end
-            after
-                ok = epgsql:close(Connection)
+result({Pid, Ref}) ->
+    receive
+        {result, Pid, Response} ->
+            receive
+                {'DOWN', Ref, process, Pid, normal} -> Response
             end;
-        {error, Reason} ->
-            Parent ! {append_connection_error, Ref, Reason}
+        {'DOWN', Ref, process, Pid, Reason} ->
+            error({worker_died, Reason})
     end.
 
-await_append_ready(Ref) ->
+kill({Pid, Ref}) ->
+    exit(Pid, kill),
     receive
-        {append_ready, Ref} ->
-            ok;
-        {append_connection_error, Ref, Reason} ->
-            error({postgres_connection_failed, Reason})
+        {'DOWN', Ref, process, Pid, killed} -> ok
     end.
 
-await_append_result(Ref) ->
+%% A fresh fixture has exactly one idle driver. Match its server PID to the
+%% wait observed independently before interrupting anything.
+blocked(C, Phase, Append) ->
+    Lock =
+        case Phase of
+            journal ->
+                ?JOURNAL;
+            _ ->
+                gate(C, Phase),
+                ?GATE
+        end,
+    hold(C, Lock),
+    {Driver, Backend} = es_store_postgres_pool:run(fun(D) -> {D, epgsql:get_backend_pid(D)} end),
+    _ = sys:get_state(es_store_postgres),
+    Writer = worker(Append),
+    [Backend] = waiting(C, Lock, 1),
+    ?assertEqual([], published(C)),
+    {Writer, Driver, Backend}.
+
+published(C) ->
+    {ok, _, Rows} = epgsql:equery(C, "SELECT event FROM es_events ORDER BY position"),
+    [binary_to_term(Bytes, [safe]) || {Bytes} <- Rows].
+
+socket_down(Driver, Ref) ->
     receive
-        {append_result, Ref, Result} ->
-            Result;
-        {append_connection_error, Ref, Reason} ->
-            error({postgres_append_failed, Reason})
+        {'DOWN', Ref, process, Driver, _} -> ok
     end.
+
+%% The new loan must be a different socket, not an abandoned session marked
+%% idle while its reply is still in flight.
+replaced(Driver) ->
+    ?assertNotEqual(Driver, es_store_postgres_pool:run(fun(D) -> D end)),
+    ?assertNot(is_process_alive(Driver)),
+    ok.
+
+interrupt(Point, Append) ->
+    observe(fun(C) ->
+        Phase =
+            case Point of
+                before_publish -> insert;
+                _ -> commit
+            end,
+        {Writer, Driver, _} = blocked(C, Phase, Append),
+        Ref = monitor(process, Driver),
+        case Point of
+            before_reply ->
+                suppress_ack(C, Driver),
+                ?assertEqual(2, length(published(C)));
+            _ ->
+                ok
+        end,
+        kill(Writer),
+        socket_down(Driver, Ref),
+        case Point of
+            before_reply -> ok;
+            _ -> unlock(C, ?GATE)
+        end,
+        fun() -> replaced(Driver) end
+    end).
+
+%% Suspend reception, not transmission. Acquiring the conflicting journal
+%% lock proves the server finished COMMIT before the driver can see its reply.
+suppress_ack(C, Driver) ->
+    ok = sys:suspend(Driver),
+    unlock(C, ?GATE),
+    [_] = sql(C, "SELECT pg_advisory_xact_lock(" ?JOURNAL ")").
+
+batch(S) ->
+    Command = es_contract_command_envelope:new(S, es_contract_command:new(change, 1, #{})),
+    [
+        es_contract_event_envelope:new(Command, I, I, es_contract_event:new(created, 1, I))
+     || I <- [1, 2]
+    ].
+
+check_history(C, S, [#{headers := #{command_id := Id}} | _] = Batch, Expected) ->
+    ?assertEqual({ok, length(Expected)}, es_store_postgres:head(S)),
+    ?assertEqual(Expected, published(C)),
+    ?assertEqual({ok, Expected}, es_store_postgres:read_stream(S, {0, infinity}, 3)),
+    ?assertEqual({ok, Expected =:= Batch}, es_store_postgres:command_committed(S, Id)),
+    {ok, Rows} = es_store_postgres:read_all({0, infinity}, 3),
+    ?assertEqual(Expected, [E || {_, E} <- Rows]),
+    Last =
+        case Rows of
+            [] -> empty;
+            _ -> element(1, lists:last(Rows))
+        end,
+    ?assertEqual({ok, Last}, es_store_postgres:global_head()).
+
+fresh_reads() ->
+    observe(fun(C) ->
+        S = stream(),
+        Batch = batch(S),
+        {First, _, _} = blocked(C, commit, fun() -> es_store_postgres:append(S, 0, Batch) end),
+        Head = worker(fun() -> es_store_postgres:head(S) end),
+        Duplicate = worker(fun() -> es_store_postgres:append(S, 0, Batch) end),
+        Other = worker(fun() -> es_store_postgres:append(S, 0, batch(S)) end),
+        waiting(C, ?JOURNAL, 3),
+        unlock(C, ?GATE),
+        ?assertEqual({ok, 2}, result(First)),
+        ?assertEqual({ok, 2}, result(Head)),
+        ?assertEqual({error, command_already_committed}, result(Duplicate)),
+        ?assertEqual({error, {wrong_expected_revision, 0, 2}}, result(Other)),
+        check_history(C, S, Batch, Batch)
+    end).
+
+recovery_barrier() ->
+    observe(fun(C) ->
+        S = stream(),
+        Batch = batch(S),
+        {Writer, Driver, _} = blocked(C, commit, fun() -> es_store_postgres:append(S, 0, Batch) end),
+        Ref = monitor(process, Driver),
+        kill(Writer),
+        socket_down(Driver, Ref),
+        %% Both Erlang processes are gone, but the server is still in COMMIT.
+        Head = worker(fun() -> es_store_postgres:head(S) end),
+        waiting(C, ?JOURNAL, 1),
+        unlock(C, ?GATE),
+        {ok, H} = result(Head),
+        Expected =
+            case H of
+                0 -> [];
+                2 -> Batch
+            end,
+        check_history(C, S, Batch, Expected),
+        replaced(Driver)
+    end).
+
+delayed_borrower() ->
+    observe(fun(C) ->
+        S = stream(),
+        Batch = batch(S),
+        {Writer, Driver, _} = blocked(C, journal, fun() -> es_store_postgres:append(S, 0, Batch) end),
+        Ref = monitor(process, Driver),
+        kill(Writer),
+        socket_down(Driver, Ref),
+        unlock(C, ?JOURNAL),
+        check_history(C, S, Batch, []),
+        replaced(Driver),
+        ?assertEqual({ok, 2}, es_store_postgres:append(S, 0, Batch)),
+        check_history(C, S, Batch, Batch)
+    end).
+
+manager_loss(Phase) ->
+    observe(fun(C) ->
+        S = stream(),
+        Batch = batch(S),
+        {Writer, Driver, _} = blocked(C, Phase, fun() -> es_store_postgres:append(S, 0, Batch) end),
+        Manager = whereis(es_store_postgres),
+        Ref = monitor(process, Driver),
+        kill({Manager, monitor(process, Manager)}),
+        socket_down(Driver, Ref),
+        Expected =
+            case Phase of
+                insert -> storage_failure;
+                commit -> outcome_unknown
+            end,
+        ?assertMatch({error, {Expected, _}}, result(Writer)),
+        unlock(C, ?GATE),
+        [{_, New, worker, _}] = supervisor:which_children(es_store_postgres_sup),
+        ?assert(is_pid(New) andalso New =/= Manager),
+        {ok, H} = es_store_postgres:head(S),
+        History =
+            case {Phase, H} of
+                {insert, 0} -> [];
+                {commit, 0} -> [];
+                {commit, 2} -> Batch
+            end,
+        check_history(C, S, Batch, History),
+        replaced(Driver)
+    end).
+
+disconnect(Phase) ->
+    observe(fun(C) ->
+        S = stream(),
+        Batch = batch(S),
+        {Writer, Driver, Backend} = blocked(C, Phase, fun() ->
+            es_store_postgres:append(S, 0, Batch)
+        end),
+        Ref = monitor(process, Driver),
+        {ok, _, [{true}]} = epgsql:equery(C, "SELECT pg_terminate_backend($1)", [Backend]),
+        Expected =
+            case Phase of
+                insert -> storage_failure;
+                commit -> outcome_unknown
+            end,
+        ?assertMatch({error, {Expected, _}}, result(Writer)),
+        socket_down(Driver, Ref),
+        unlock(C, ?GATE),
+        check_history(C, S, Batch, []),
+        replaced(Driver)
+    end).
+
+lost_ack() ->
+    observe(fun(C) ->
+        S = stream(),
+        Batch = batch(S),
+        {Writer, Driver, _} = blocked(C, commit, fun() -> es_store_postgres:append(S, 0, Batch) end),
+        suppress_ack(C, Driver),
+        ?assertEqual(Batch, published(C)),
+        kill({Driver, monitor(process, Driver)}),
+        ?assertMatch({error, {outcome_unknown, _}}, result(Writer)),
+        check_history(C, S, Batch, Batch),
+        replaced(Driver),
+        ?assertEqual({error, command_already_committed}, es_store_postgres:append(S, 0, Batch)),
+        ?assertEqual(Batch, published(C))
+    end).
+
+rejected_commit() ->
+    observe(fun(C) ->
+        S = stream(),
+        Batch = batch(S),
+        trigger(
+            C,
+            "AFTER INSERT ON es_events DEFERRABLE INITIALLY DEFERRED",
+            "RAISE EXCEPTION 'reject';"
+        ),
+        ?assertMatch({error, {storage_failure, _}}, es_store_postgres:append(S, 0, Batch)),
+        check_history(C, S, Batch, [])
+    end).

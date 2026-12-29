@@ -9,34 +9,40 @@ identities or executable terms. Event stream keys use deterministic encoding.
 PostgreSQL owns the global position; positions, sequences and recording times
 must fit a signed BIGINT. The indexed fields are projections of the original
 envelope, never a source of defaults or schema upgrades.
+
+Only the borrower can submit COMMIT, and only after taking the journal lock.
+Publication is PostgreSQL's commit, not receipt of its reply. If the borrower
+dies before submission the discarded session cannot commit. After submission
+a successor's locked `head/1` waits for the transaction to resolve and takes
+a fresh READ COMMITTED snapshot, including across connection manager restarts.
 """.
 
 -include_lib("epgsql/include/epgsql.hrl").
 
 -behaviour(es_contract_event_store).
 -behaviour(es_contract_snapshot_store).
--behaviour(gen_server).
 
 -export([start/0, stop/0, start_link/0, append/3, fold/4, fold_all/3, store/1, load_latest/2]).
--export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
+-export([head/1, global_head/0, command_committed/2, read_stream/3, read_all/2]).
+-export_type([stream_id/0, sequence/0, revision/0, event/0, snapshot/0, position/0]).
 
 -type stream_id() :: es_contract_stream:id().
 -type sequence() :: es_contract_stream:sequence().
 -type revision() :: es_contract_aggregate:revision().
 -type event() :: es_contract_event_envelope:t().
 -type snapshot() :: es_contract_snapshot:t().
--type state() :: #{connection := pid() | undefined}.
+-type position() :: es_contract_event_store:position().
 
 -define(APP, es_store_postgres).
 -define(MAX_BIGINT, 16#7FFFFFFFFFFFFFFF).
--define(SERVER, ?MODULE).
 -define(INSERT_EVENT_SQL,
-    "INSERT INTO es_events (aggregate_type, event_type, recorded_at, stream_id, sequence, event) "
-    "VALUES ($1, $2, $3, $4, $5, $6)"
+    "INSERT INTO es_events "
+    "(aggregate_type, event_type, recorded_at, stream_id, sequence, command_id, event) "
+    "VALUES ($1, $2, $3, $4, $5, $6, $7)"
 ).
 -define(SELECT_EVENTS,
-    "SELECT position, aggregate_type, event_type, recorded_at, stream_id, sequence, event "
-    "FROM es_events "
+    "SELECT position, aggregate_type, event_type, recorded_at, "
+    "stream_id, sequence, command_id, event FROM es_events "
 ).
 %% ponytail: global append lock; partition only with a commit-ordered position allocator.
 -define(EVENT_LOG_LOCK_SQL, "SELECT pg_advisory_xact_lock(1211474465, 1896208284)").
@@ -57,138 +63,35 @@ start() ->
 
 -spec stop() -> ok.
 stop() ->
-    case erlang:whereis(?SERVER) of
-        undefined ->
-            ok;
-        Pid ->
-            gen_server:stop(Pid)
+    case application:stop(?APP) of
+        ok -> ok;
+        {error, {not_started, ?APP}} -> ok
     end.
 
 -spec start_link() -> gen_server:start_ret().
 start_link() ->
-    gen_server:start_link({local, ?SERVER}, ?MODULE, [], []).
-
--spec append(stream_id(), revision(), [event()]) -> {ok, revision()} | {error, term()}.
-append(StreamId, ExpectedSequence, Events) ->
-    case es_contract_event_store:validate_append(StreamId, ExpectedSequence, Events) of
-        ok ->
-            gen_server:call(?SERVER, {append, StreamId, ExpectedSequence, Events}, infinity);
-        {error, _} = Error ->
-            Error
-    end.
-
--spec fold(
-    stream_id(), fun((event(), sequence(), AccIn) -> AccOut), Acc0, es_contract_range:range()
-) ->
-    {ok, AccOut} | {error, term()}
-when
-    AccIn :: term(),
-    AccOut :: term(),
-    Acc0 :: AccIn.
-fold(StreamId, FoldFun, Acc0, Range) when is_function(FoldFun, 3) ->
-    gen_server:call(?SERVER, {fold, StreamId, FoldFun, Acc0, Range}, infinity).
-
--spec fold_all(
-    fun((event(), es_contract_event_store:position(), AccIn) -> AccOut),
-    Acc0,
-    es_contract_range:range()
-) -> {ok, AccOut} | {error, term()} when
-    AccIn :: term(),
-    AccOut :: term(),
-    Acc0 :: AccIn.
-fold_all(FoldFun, Acc0, Range) when is_function(FoldFun, 3) ->
-    gen_server:call(?SERVER, {fold_all, FoldFun, Acc0, Range}, infinity).
-
--spec store(snapshot()) -> ok | {error, es_contract_snapshot_store:store_error()}.
-store(Snapshot) ->
-    case es_contract_snapshot:validate(Snapshot) of
-        ok ->
-            case Snapshot of
-                #{headers := #{revision := Revision}} when Revision > ?MAX_BIGINT ->
-                    {error, {invalid_snapshot, revision_out_of_range}};
-                _ ->
-                    snapshot_call({store, Snapshot})
-            end;
-        {error, Reason} ->
-            {error, {invalid_snapshot, Reason}}
-    end.
-
--spec load_latest(stream_id(), revision()) ->
-    {ok, snapshot()} | not_found | {error, es_contract_snapshot_store:read_error()}.
-load_latest(StreamId, MaxRevision) when is_integer(MaxRevision), MaxRevision >= 0 ->
-    snapshot_call({load_latest, StreamId, MaxRevision}).
-
-%% An unavailable store is a reported failure: snapshots are optional.
-snapshot_call(Request) ->
-    try
-        gen_server:call(?SERVER, Request, infinity)
-    catch
-        exit:Reason -> {error, {storage_failure, Reason}}
-    end.
-
--spec init([]) -> {ok, #{connection := undefined}}.
-init([]) ->
-    %% Load the structural atoms before the first safe decode, even on a read-only node.
+    %% Load structural atoms before the first safe decode on a read-only node.
     {module, es_contract_event_envelope} = code:ensure_loaded(es_contract_event_envelope),
     {module, es_contract_message} = code:ensure_loaded(es_contract_message),
     {module, es_contract_snapshot} = code:ensure_loaded(es_contract_snapshot),
-    {ok, #{connection => undefined}}.
+    es_store_postgres_pool:start_link(fun connect/1).
 
--spec handle_call(term(), gen_server:from(), state()) -> {reply, term(), state()}.
-handle_call(Request, _From, State0) ->
-    case ensure_connection(State0) of
-        {ok, Connection, State} ->
-            {reply, execute_request(Request, Connection), State};
-        {error, Reason, State} ->
-            {reply, request_error(Request, Reason), State}
-    end.
-
--spec handle_cast(term(), state()) -> {noreply, state()}.
-handle_cast(_Request, State) ->
-    {noreply, State}.
-
--spec handle_info(term(), state()) -> {noreply, state()}.
-handle_info(_Info, State) ->
-    {noreply, State}.
-
--spec terminate(term(), state()) -> ok.
-terminate(_Reason, #{connection := undefined}) ->
-    ok;
-terminate(_Reason, #{connection := Connection}) ->
-    close_connection(Connection).
-
--spec code_change(term(), state(), term()) -> {ok, state()}.
-code_change(_OldVsn, State, _Extra) ->
-    {ok, State}.
-
--spec ensure_connection(state()) -> {ok, pid(), state()} | {error, term(), state()}.
-ensure_connection(#{connection := undefined} = State) ->
-    case connect() of
-        {ok, Connection} ->
-            case ensure_schema(Connection) of
+connect(Initialized) ->
+    case epgsql:connect(connection_options()) of
+        {ok, C} when not Initialized ->
+            case
+                epgsql:with_transaction(C, fun ensure_schema/1, #{
+                    ensure_committed => true, reraise => false
+                })
+            of
                 ok ->
-                    {ok, Connection, State#{connection := Connection}};
-                {error, Reason} ->
-                    close_connection(Connection),
-                    {error, Reason, State}
+                    {ok, C};
+                {rollback, Reason} ->
+                    ok = epgsql:close(C),
+                    {error, Reason}
             end;
-        {error, Reason} ->
-            {error, Reason, State}
-    end;
-ensure_connection(#{connection := Connection} = State) ->
-    {ok, Connection, State}.
-
-connect() ->
-    epgsql:connect(connection_options()).
-
--spec close_connection(pid()) -> ok.
-close_connection(Connection) ->
-    try epgsql:close(Connection) of
-        _ ->
-            ok
-    catch
-        _:_ ->
-            ok
+        Result ->
+            Result
     end.
 
 connection_options() ->
@@ -240,6 +143,8 @@ to_string(Value) when is_atom(Value) ->
     atom_to_list(Value).
 
 ensure_schema(Connection) ->
+    %% Serialize concurrent first opens, including CREATE TABLE IF NOT EXISTS.
+    lock(Connection),
     execute_statements(Connection, [
         "CREATE TABLE IF NOT EXISTS es_events ("
         "aggregate_type TEXT NOT NULL, "
@@ -248,10 +153,12 @@ ensure_schema(Connection) ->
         "stream_id BYTEA NOT NULL, "
         "sequence BIGINT NOT NULL CHECK (sequence > 0), "
         "position BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, "
+        "command_id BYTEA NOT NULL CHECK (octet_length(command_id) = 16), "
         "event BYTEA NOT NULL, "
         "UNIQUE (stream_id, sequence))",
         %% Reject a pre-envelope table before creating any indexes or snapshot tables.
         ?SELECT_EVENTS "LIMIT 0",
+        "CREATE INDEX IF NOT EXISTS es_events_by_command ON es_events (stream_id, command_id)",
         "CREATE INDEX IF NOT EXISTS es_events_type_position_idx "
         "ON es_events (aggregate_type, event_type, position)",
         "CREATE INDEX IF NOT EXISTS es_events_type_recorded_at_position_idx "
@@ -271,201 +178,330 @@ execute_statements(Connection, [Statement | Rest]) ->
         {ok, _Columns, []} ->
             execute_statements(Connection, Rest);
         {error, #error{codename = undefined_column} = Reason} ->
-            {error, {incompatible_journal, Reason}};
+            error({incompatible_journal, Reason});
         {error, Reason} ->
-            {error, Reason}
+            error(Reason)
     end.
 
-execute_request({append, StreamId, ExpectedSequence, Events}, Connection) ->
-    append_events(Connection, StreamId, ExpectedSequence, Events);
-execute_request({fold, StreamId, FoldFun, Acc0, Range}, Connection) ->
-    fold_events(Connection, stream_query(StreamId, Range), sequence, FoldFun, Acc0);
-execute_request({fold_all, FoldFun, Acc0, Range}, Connection) ->
-    fold_events(Connection, global_query(Range), position, FoldFun, Acc0);
-execute_request({store, Snapshot}, Connection) ->
-    store_snapshot(Connection, Snapshot);
-execute_request({load_latest, StreamId, MaxRevision}, Connection) ->
-    load_snapshot(Connection, StreamId, MaxRevision).
+-spec append(stream_id(), revision(), [event()]) -> {ok, revision()} | {error, term()}.
+append(Stream, Expected, Events) ->
+    maybe
+        {ok, Id} ?= es_contract_event_store:validate_batch(Stream, Expected, Events),
+        es_store_postgres_pool:run(fun(C) ->
+            append_locked(C, stream_key(Stream), Id, Expected, Events)
+        end)
+    end.
 
-request_error({store, _Snapshot}, Reason) ->
-    {error, {storage_failure, Reason}};
-request_error({load_latest, _StreamId, _MaxRevision}, Reason) ->
-    {error, {storage_failure, Reason}};
-request_error(_Request, Reason) ->
+append_locked(C, Key, Id, Expected, Events) ->
+    begin_locked(C),
+    case Id =/= undefined andalso committed(C, Key, Id) of
+        true ->
+            rollback(C, command_already_committed);
+        false ->
+            case revision(C, Key) of
+                Expected ->
+                    Count = insert_events(C, Events, Key),
+                    commit(C, Count > 0),
+                    {ok, Expected + Count};
+                Actual ->
+                    rollback(C, {wrong_expected_revision, Expected, Actual})
+            end
+    end.
+
+-spec head(stream_id()) -> {ok, revision()} | {error, term()}.
+head(Stream) ->
+    es_store_postgres_pool:run(fun(C) ->
+        Key = stream_key(Stream),
+        begin_locked(C),
+        Head = revision(C, Key),
+        commit(C, false),
+        {ok, Head}
+    end).
+
+-spec global_head() -> {ok, position() | empty} | {error, term()}.
+global_head() ->
+    es_store_postgres_pool:run(fun(C) ->
+        case query(C, "SELECT MAX(position) FROM es_events", []) of
+            [{null}] -> {ok, empty};
+            [{Position}] -> {ok, Position}
+        end
+    end).
+
+-spec command_committed(stream_id(), es_contract_command_envelope:id()) ->
+    {ok, boolean()} | {error, term()}.
+command_committed(Stream, Id) ->
+    es_store_postgres_pool:run(fun(C) -> {ok, committed(C, stream_key(Stream), Id)} end).
+
+committed(C, Key, Id) ->
+    [{Exists}] = query(
+        C,
+        "SELECT EXISTS (SELECT 1 FROM es_events WHERE stream_id = $1 AND command_id = $2)",
+        [Key, Id]
+    ),
+    Exists.
+
+revision(C, Key) ->
+    [{Actual}] = query(
+        C, "SELECT COALESCE(MAX(sequence), 0) FROM es_events WHERE stream_id = $1", [Key]
+    ),
+    Actual.
+
+begin_locked(C) ->
+    command(C, "BEGIN ISOLATION LEVEL READ COMMITTED"),
+    lock(C).
+
+%% Never combine this statement with a membership or revision read: its
+%% snapshot may predate the release of the lock by the previous publisher.
+lock(C) ->
+    [_] = query(C, ?EVENT_LOG_LOCK_SQL, []),
+    ok.
+
+query(C, Sql, Params) ->
+    case epgsql:equery(C, Sql, Params) of
+        {ok, _, Rows} -> Rows;
+        {error, Reason} -> throw({storage_failure, Reason})
+    end.
+
+command(C, Sql) ->
+    case epgsql:squery(C, Sql) of
+        {ok, [], []} -> ok;
+        {error, Reason} -> throw({storage_failure, Reason})
+    end.
+
+rollback(C, Reason) ->
+    command(C, "ROLLBACK"),
     {error, Reason}.
 
--spec append_events(pid(), stream_id(), revision(), [event()]) ->
-    {ok, revision()} | {error, term()}.
-append_events(Connection, StreamId, ExpectedSequence, Events) ->
+%% A successful simple-query response can also mean ROLLBACK. The command
+%% tag must be read before the connection can be returned to another caller.
+commit(C, Publishing) ->
+    Failure =
+        case Publishing of
+            true -> outcome_unknown;
+            false -> storage_failure
+        end,
     try
-        epgsql:with_transaction(Connection, fun(TransactionConnection) ->
-            ok = lock_event_log(TransactionConnection),
-            ActualSequence = stream_sequence(TransactionConnection, StreamId),
-            case ActualSequence of
-                ExpectedSequence ->
-                    ok = insert_events(TransactionConnection, Events),
-                    {ok, ExpectedSequence + length(Events)};
-                _ ->
-                    {error, {wrong_expected_sequence, ExpectedSequence, ActualSequence}}
-            end
-        end)
-    of
-        {ok, _} = Result ->
-            Result;
-        {error, _} = Error ->
-            Error;
-        {rollback, Reason} ->
-            {error, Reason}
+        case epgsql:squery(C, "COMMIT") of
+            {ok, [], []} ->
+                case epgsql:get_cmd_status(C) of
+                    {ok, commit} -> ok;
+                    {ok, rollback} -> throw({storage_failure, rollback});
+                    {ok, Tag} -> throw({Failure, {unexpected_commit_status, Tag}})
+                end;
+            {error, #error{severity = error} = Rejection} ->
+                throw({storage_failure, Rejection});
+            {error, Reason} ->
+                throw({Failure, Reason})
+        end
     catch
-        Class:Reason ->
-            {error, {Class, Reason}}
+        exit:Why -> throw({Failure, Why})
     end.
 
--spec lock_event_log(pid()) -> ok.
-lock_event_log(Connection) ->
-    case epgsql:equery(Connection, ?EVENT_LOG_LOCK_SQL) of
-        {ok, _Count} ->
-            ok;
-        {ok, _Columns, _Rows} ->
-            ok;
+insert_events(_, [], _) ->
+    0;
+insert_events(C, Events, Key) ->
+    Params = [parameters(Event, Key) || Event <- Events],
+    case epgsql:parse(C, ?INSERT_EVENT_SQL) of
+        {ok, Statement} ->
+            {[], Results} = epgsql:execute_batch(C, Statement, Params),
+            check_inserts(Results, Params, 0);
         {error, Reason} ->
-            error({event_log_lock_failed, Reason})
+            throw({storage_failure, Reason})
     end.
 
--spec stream_sequence(pid(), stream_id()) -> revision().
-stream_sequence(Connection, StreamId) ->
-    case
-        epgsql:equery(
-            Connection,
-            "SELECT COALESCE(MAX(sequence), 0) FROM es_events WHERE stream_id = $1",
-            [stream_key(StreamId)]
-        )
-    of
-        {ok, _Columns, [{ActualSequence}]} ->
-            ActualSequence;
-        {error, Reason} ->
-            error({stream_sequence_failed, Reason})
-    end.
+check_inserts([], [], N) -> N;
+check_inserts([{ok, 1} | Rest], [_ | Params], N) -> check_inserts(Rest, Params, N + 1);
+check_inserts([{error, Reason} | _], _, _) -> throw({storage_failure, Reason});
+check_inserts(_, _, _) -> throw({storage_failure, incomplete_insert}).
 
--spec insert_events(pid(), [event()]) -> ok.
-insert_events(_Connection, []) ->
-    ok;
-insert_events(Connection, [Event | Rest]) ->
-    {Aggregate, Type, RecordedAt, StreamKey, Sequence} = event_columns(Event),
-    case
-        epgsql:equery(Connection, ?INSERT_EVENT_SQL, [
-            Aggregate, Type, RecordedAt, StreamKey, Sequence, encode(Event)
-        ])
-    of
-        {ok, 1} ->
-            insert_events(Connection, Rest);
-        {error, Reason} ->
-            error({insert_failed, Reason})
+parameters(#{metadata := Metadata, data := Data} = Event, Key) ->
+    {Aggregate, Type, RecordedAt, Sequence, CommandId} = event_columns(Event),
+    case Sequence =< ?MAX_BIGINT andalso RecordedAt =< ?MAX_BIGINT of
+        true ->
+            stable(Metadata),
+            stable(Data),
+            [Aggregate, Type, RecordedAt, Key, Sequence, CommandId, encode(Event)];
+        false ->
+            throw({storage_failure, {encoding_failed, bigint_out_of_range}})
     end.
 
 event_columns(#{
     headers := #{
-        stream_id := {Aggregate, _} = StreamId,
+        stream_id := {Aggregate, _},
         sequence := Sequence,
+        command_id := CommandId,
         recorded_at := RecordedAt
     },
     data := #{type := Type}
 }) ->
-    {
-        atom_to_binary(Aggregate, utf8),
-        type_to_binary(Type),
-        RecordedAt,
-        stream_key(StreamId),
-        Sequence
-    }.
+    {atom_to_binary(Aggregate, utf8), type_to_binary(Type), RecordedAt, Sequence, CommandId}.
 
 stream_key(StreamId) ->
+    stable(StreamId),
     term_to_binary(StreamId, [compressed, deterministic]).
 
+%% Process-local terms have an external encoding, but no persistent identity.
+stable(Value) when is_pid(Value); is_port(Value); is_reference(Value); is_function(Value) ->
+    throw({storage_failure, {encoding_failed, unstable_term}});
+stable([H | T]) ->
+    stable(H),
+    stable(T);
+stable(Tuple) when is_tuple(Tuple) ->
+    stable_tuple(Tuple, tuple_size(Tuple));
+stable(Map) when is_map(Map) ->
+    maps:foreach(
+        fun(K, V) ->
+            stable(K),
+            stable(V)
+        end,
+        Map
+    );
+stable(_) ->
+    ok.
+
+stable_tuple(_, 0) ->
+    ok;
+stable_tuple(T, I) ->
+    stable(element(I, T)),
+    stable_tuple(T, I - 1).
+
 -spec type_to_binary(es_contract_message:type()) -> binary().
-type_to_binary(Type) when is_atom(Type) ->
-    atom_to_binary(Type, utf8);
-type_to_binary(Type) when is_binary(Type) ->
-    Type.
+type_to_binary(Type) when is_atom(Type) -> atom_to_binary(Type, utf8);
+type_to_binary(Type) when is_binary(Type) -> Type.
 
--spec stream_query(stream_id(), es_contract_range:range()) -> {iodata(), [term()]}.
-stream_query(StreamId, Range) ->
-    From = es_contract_range:lower_bound(Range),
-    case es_contract_range:upper_bound(Range) of
-        infinity ->
-            {
-                ?SELECT_EVENTS "WHERE stream_id = $1 AND sequence >= $2 ORDER BY sequence",
-                [stream_key(StreamId), From]
-            };
-        To ->
-            {
-                ?SELECT_EVENTS
-                "WHERE stream_id = $1 AND sequence >= $2 AND sequence < $3 ORDER BY sequence",
-                [stream_key(StreamId), From, To]
-            }
+-spec read_stream(stream_id(), es_contract_range:range(), pos_integer()) ->
+    {ok, [event()]} | {error, term()}.
+read_stream(Stream, Range, Limit) ->
+    page({stream, Stream}, Range, Limit).
+
+-spec read_all(es_contract_range:range(), pos_integer()) ->
+    {ok, [{position(), event()}]} | {error, term()}.
+read_all(Range, Limit) ->
+    page(global, Range, Limit).
+
+page(_, _, Limit) when not is_integer(Limit) orelse Limit =< 0 ->
+    {error, {invalid_limit, Limit}};
+page(View, {From, To}, Limit) when
+    is_integer(From) andalso From >= 0 andalso
+        (To =:= infinity orelse (is_integer(To) andalso To >= From))
+->
+    es_store_postgres_pool:run(fun(C) ->
+        Rows = select_rows(C, View, From, To, min(Limit, ?MAX_BIGINT)),
+        decode_rows(Rows, View, [])
+    end);
+page(_, Range, _) ->
+    {error, {invalid_range, Range}}.
+
+select_rows(C, View, From, To, Limit) ->
+    {Sql, Params} =
+        case View of
+            {stream, Stream} ->
+                {
+                    ?SELECT_EVENTS
+                    "WHERE sequence BETWEEN $1 AND $2 AND stream_id = $4 "
+                    "ORDER BY sequence LIMIT $3",
+                    [stream_key(Stream)]
+                };
+            global ->
+                {?SELECT_EVENTS "WHERE position BETWEEN $1 AND $2 ORDER BY position LIMIT $3", []}
+        end,
+    case From > ?MAX_BIGINT orelse From =:= To of
+        true ->
+            [];
+        false ->
+            Last = min(To, ?MAX_BIGINT + 1) - 1,
+            query(C, Sql, [From, Last, Limit | Params])
     end.
 
-global_query(Range) ->
-    From = es_contract_range:lower_bound(Range),
-    case es_contract_range:upper_bound(Range) of
-        infinity ->
-            {
-                ?SELECT_EVENTS "WHERE position >= $1 ORDER BY position",
-                [From]
-            };
-        To ->
-            {
-                ?SELECT_EVENTS "WHERE position >= $1 AND position < $2 ORDER BY position",
-                [From, To]
-            }
-    end.
-
-fold_events(Connection, {Sql, Params}, View, FoldFun, Acc) ->
-    case epgsql:equery(Connection, Sql, Params) of
-        {ok, _Columns, Rows} ->
-            fold_rows(Rows, View, FoldFun, Acc);
-        {error, Reason} ->
-            {error, Reason}
-    end.
-
-fold_rows([], _View, _FoldFun, Acc) ->
-    {ok, Acc};
-fold_rows([Row | Rest], View, FoldFun, Acc) ->
-    {Position, Aggregate, Type, RecordedAt, StreamKey, Sequence, Encoded} = Row,
-    Columns = {Aggregate, Type, RecordedAt, StreamKey, Sequence},
-    case decode_event(Encoded, Columns) of
+decode_rows([], _, Acc) ->
+    {ok, lists:reverse(Acc)};
+decode_rows([{Pos, Aggregate, Type, At, Key, Seq, Id, Bytes} | Rest], View, Acc) ->
+    case decode_event(Bytes, Key, {Aggregate, Type, At, Seq, Id}) of
         {ok, Event} ->
-            Index =
+            Item =
                 case View of
-                    sequence -> Sequence;
-                    position -> Position
+                    global -> {Pos, Event};
+                    {stream, _} -> Event
                 end,
-            try FoldFun(Event, Index, Acc) of
-                Next -> fold_rows(Rest, View, FoldFun, Next)
-            catch
-                Class:Reason -> {error, {Class, Reason}}
-            end;
+            decode_rows(Rest, View, [Item | Acc]);
         {error, Reason} ->
             {error, {corrupted_event, Reason}}
     end.
 
-decode_event(Encoded, Columns) ->
-    try binary_to_term(Encoded, [safe, used]) of
-        {Event, Used} when Used =:= byte_size(Encoded) ->
-            maybe
-                ok ?= es_contract_event_envelope:validate(Event),
-                case event_columns(Event) of
-                    Columns -> {ok, Event};
-                    _ -> {error, inconsistent_event_columns}
-                end
-            end;
-        _ ->
-            {error, invalid_encoding}
+decode_event(Encoded, Key, Columns) ->
+    try
+        case binary_to_term(Encoded, [safe, used]) of
+            {Event, Used} when Used =:= byte_size(Encoded) ->
+                validate_event(Event, Key, Columns);
+            _ ->
+                {error, invalid_encoding}
+        end
     catch
-        error:badarg -> {error, invalid_encoding}
+        error:badarg -> {error, invalid_encoding};
+        throw:{storage_failure, {encoding_failed, Reason}} -> {error, Reason}
     end.
 
--spec store_snapshot(pid(), snapshot()) -> ok | {error, {storage_failure, term()}}.
+validate_event(Event, Key, Columns) ->
+    maybe
+        ok ?= es_contract_event_envelope:validate(Event),
+        #{headers := #{stream_id := Stream}, metadata := Metadata, data := Data} = Event,
+        stable(Metadata),
+        stable(Data),
+        case event_columns(Event) =:= Columns andalso stream_key(Stream) =:= Key of
+            true -> {ok, Event};
+            false -> {error, inconsistent_event_columns}
+        end
+    end.
+
+-spec fold(
+    stream_id(), fun((event(), sequence(), term()) -> term()), term(), es_contract_range:range()
+) ->
+    {ok, term()} | {error, term()}.
+fold(Stream, Fun, Acc, Range) ->
+    reduce(read_stream(Stream, Range, ?MAX_BIGINT), Fun, Acc).
+
+-spec fold_all(fun((event(), position(), term()) -> term()), term(), es_contract_range:range()) ->
+    {ok, term()} | {error, term()}.
+fold_all(Fun, Acc, Range) ->
+    reduce(read_all(Range, ?MAX_BIGINT), Fun, Acc).
+
+%% Do not hold the loan across arbitrary consumer code.
+reduce({ok, Items}, Fun, Initial) ->
+    Step = fun
+        ({Position, Event}, Acc) -> Fun(Event, Position, Acc);
+        (#{headers := #{sequence := Seq}} = Event, Acc) -> Fun(Event, Seq, Acc)
+    end,
+    try
+        {ok, lists:foldl(Step, Initial, Items)}
+    catch
+        Class:Reason -> {error, {Class, Reason}}
+    end;
+reduce({error, _} = Error, _, _) ->
+    Error.
+
+-spec store(snapshot()) -> ok | {error, es_contract_snapshot_store:store_error()}.
+store(Snapshot) ->
+    case es_contract_snapshot:validate(Snapshot) of
+        ok ->
+            case Snapshot of
+                #{headers := #{revision := Revision}} when Revision > ?MAX_BIGINT ->
+                    {error, {invalid_snapshot, revision_out_of_range}};
+                _ ->
+                    es_store_postgres_pool:run(fun(C) ->
+                        stable(Snapshot),
+                        store_snapshot(C, Snapshot)
+                    end)
+            end;
+        {error, Reason} ->
+            {error, {invalid_snapshot, Reason}}
+    end.
+
+-spec load_latest(stream_id(), revision()) ->
+    {ok, snapshot()} | not_found | {error, es_contract_snapshot_store:read_error()}.
+load_latest(StreamId, MaxRevision) when is_integer(MaxRevision), MaxRevision >= 0 ->
+    es_store_postgres_pool:run(fun(C) -> load_snapshot(C, StreamId, MaxRevision) end).
+
+-spec store_snapshot(pid(), snapshot()) -> ok.
 store_snapshot(
     Connection, #{headers := #{stream_id := StreamId, revision := Revision}} = Snapshot
 ) ->
@@ -477,7 +513,7 @@ store_snapshot(
         {ok, _Count} ->
             ok;
         {error, Reason} ->
-            {error, {storage_failure, Reason}}
+            throw({storage_failure, Reason})
     end.
 
 %% The `sequence` column holds the snapshot revision.
@@ -496,7 +532,7 @@ load_snapshot(Connection, StreamId, MaxRevision) ->
         {ok, _Columns, []} ->
             not_found;
         {error, Reason} ->
-            {error, {storage_failure, Reason}}
+            throw({storage_failure, Reason})
     end.
 
 decode_snapshot(StreamId, MaxRevision, Encoded) ->

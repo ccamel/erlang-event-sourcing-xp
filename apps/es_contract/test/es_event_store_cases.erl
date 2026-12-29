@@ -139,9 +139,14 @@ pages(#{module := Store, gap := Gap}) ->
     {ok, 4} = Store:append(S, 2, Next),
     {ok, H} = Store:global_head(),
     {ok, [{P, One}, {Q, Two}, {R, Three}, {H, Four}] = Log} = Store:read_all(?ALL, 10),
-    ?assert(P + 1 < Q andalso Q < R andalso R < H),
-    ?assertEqual({ok, []}, Store:read_all({P + 1, Q}, 3)),
-    ?assertEqual({ok, [{Q, Two}]}, Store:read_all({P + 1, R}, 2)),
+    ?assert(P < Q andalso Q < R andalso R < H),
+    %% A backend may allocate contiguous positions inside one transaction.
+    [{Left, {Right, _} = Following} | _] = [
+        {A, B}
+     || {A, {NextPos, _} = B} <- [{P, {Q, Two}}, {Q, {R, Three}}], A + 1 < NextPos
+    ],
+    ?assertEqual({ok, []}, Store:read_all({Left + 1, Right}, 3)),
+    ?assertEqual({ok, [Following]}, Store:read_all({Left + 1, Right + 1}, 2)),
     lists:foreach(
         fun(Limit) ->
             ?assertEqual(
