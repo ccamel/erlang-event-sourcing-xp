@@ -1,0 +1,7 @@
+{application, rebar3_commitlint, [
+    {description, "Commit message lint provider"},
+    {vsn, "0.1.0"},
+    {modules, []},
+    {registered, []},
+    {applications, [kernel, stdlib]}
+]}.
