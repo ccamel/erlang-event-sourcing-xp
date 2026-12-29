@@ -1,10 +1,13 @@
 -module(es_store_mnesia).
 -moduledoc """
-The Mnesia-based implementation of the event store.
-Stores historical envelopes as native Erlang terms in a `set` (RAM copies
-by default). Choose stable terms for data that must survive a restart.
-Legacy `ordered_set` journals cannot distinguish numeric stream IDs such as
-`1` and `1.0` and must be replaced offline, not reused.
+Single-node, volatile Mnesia journal (`ram_copies`). The calling process owns
+the top-level transaction. All views conflict with appends on `global_position`;
+Mnesia resolves the coordinator's decision before releasing its locks.
+
+Only immutable rows are written. OTP may redo a decided transaction if the
+coordinator dies after releasing locks but before unregistering. Rewriting an
+old counter would then regress the head. Both heads are instead the greatest
+published keys. Native terms retain exact identity for this journal's lifetime.
 """.
 
 -behaviour(es_contract_event_store).
@@ -16,6 +19,11 @@ Legacy `ordered_set` journals cannot distinguish numeric stream IDs such as
     fold/4,
     fold_all/3,
     append/3,
+    command_committed/2,
+    head/1,
+    global_head/0,
+    read_stream/3,
+    read_all/2,
     store/1,
     load_latest/2
 ]).
@@ -31,13 +39,12 @@ Legacy `ordered_set` journals cannot distinguish numeric stream IDs such as
 -type snapshot() :: es_contract_snapshot:t().
 -type snapshot_data() :: es_contract_aggregate:state().
 
--record(event_record, {
-    key :: es_contract_event_envelope:key(),
-    stream_id :: stream_id(),
-    sequence :: sequence(),
-    position :: es_contract_event_store:position(),
-    event :: event()
-}).
+-export_type([revision/0, position/0]).
+-type revision() :: es_contract_aggregate:revision().
+-type position() :: es_contract_event_store:position().
+
+-record(journal_row, {key, value}).
+-record(journal_position, {key, value}).
 
 -record(snapshot_record, {
     stream_id :: stream_id(),
@@ -53,187 +60,295 @@ Legacy `ordered_set` journals cannot distinguish numeric stream IDs such as
 -define(SNAPSHOT_TABLE_NAME_KEY, {?MODULE, snapshot_table_name}).
 -define(POSITION_COUNTER_TABLE_NAME_KEY, {?MODULE, position_counter_table_name}).
 
+-define(JOURNAL, {es_contract_event_store, ?MODULE}).
+
 -spec start() -> ok.
 start() ->
     cache_table_names(),
-    EventTable = event_table_name(),
-    SnapshotTable = snapshot_table_name(),
-    PositionCounterTable = position_counter_table_name(),
-    try mnesia:table_info(EventTable, all) of
-        Properties ->
-            Fields = record_info(fields, event_record),
-            case maps:from_list(Properties) of
-                #{type := set, record_name := event_record, attributes := Fields} -> ok;
-                _ -> error({incompatible_journal, EventTable})
-            end
-    catch
-        exit:{aborted, {no_exists, EventTable, all}} ->
-            case
-                mnesia:create_table(
-                    EventTable,
-                    [
-                        {attributes, record_info(fields, event_record)},
-                        {record_name, event_record},
-                        {type, set}
-                    ]
-                )
-            of
-                {atomic, ok} ->
-                    ok;
-                {aborted, Reason} ->
-                    erlang:error(Reason)
-            end
+    Events = event_table_name(),
+    Positions = position_counter_table_name(),
+    Snapshots = snapshot_table_name(),
+    Tables = mnesia:system_info(tables),
+    case {lists:member(Events, Tables), lists:member(Positions, Tables)} of
+        {false, false} ->
+            create_journal(Events, Positions, Snapshots, Tables);
+        {true, true} ->
+            check_table(Events, journal_row, record_info(fields, journal_row)),
+            check_table(Positions, journal_position, record_info(fields, journal_position));
+        {false, true} ->
+            error({incompatible_journal, Events});
+        {true, false} ->
+            error({incompatible_journal, Positions})
     end,
-    ensure_snapshot_table(SnapshotTable),
-    %% Create position counter table if it doesn't exist
-    try mnesia:table_info(PositionCounterTable, all) of
+    Owner = whereis(mnesia_tm),
+    case mnesia:transaction(fun() -> journal_id(Events, Positions, read) end) of
+        {atomic, Id} ->
+            Journal = #{owner => Owner, id => Id},
+            case persistent_term:get(?JOURNAL, Journal) of
+                Journal ->
+                    ensure_snapshot_table(Snapshots),
+                    persistent_term:put(?JOURNAL, Journal);
+                _ ->
+                    error(journal_lost)
+            end;
+        {aborted, Reason} ->
+            error(Reason)
+    end.
+
+create_journal(Events, Positions, Snapshots, Tables) ->
+    case
+        persistent_term:get(?JOURNAL, undefined) =/= undefined orelse
+            lists:member(Snapshots, Tables)
+    of
+        true -> error(journal_lost);
+        false -> ok
+    end,
+    create_table(Events, journal_row, record_info(fields, journal_row)),
+    create_table(Positions, journal_position, record_info(fields, journal_position)),
+    Id = make_ref(),
+    {atomic, ok} = mnesia:transaction(fun() ->
+        ok = mnesia:write(Positions, #journal_position{key = global_position, value = Id}, write),
+        mnesia:write(Events, #journal_row{key = journal_id, value = Id}, write)
+    end),
+    ok.
+
+create_table(Table, Name, Fields) ->
+    {atomic, ok} = mnesia:create_table(Table, [
+        {attributes, Fields}, {record_name, Name}, {type, ordered_set}, {ram_copies, [node()]}
+    ]),
+    ok.
+
+check_table(Table, Name, Fields) ->
+    Local = node(),
+    case maps:from_list(mnesia:table_info(Table, all)) of
+        #{
+            type := ordered_set,
+            record_name := Name,
+            attributes := Fields,
+            ram_copies := [Local],
+            disc_copies := [],
+            disc_only_copies := []
+        } ->
+            ok;
         _ ->
-            ok
-    catch
-        exit:{aborted, {no_exists, PositionCounterTable, all}} ->
-            case
-                mnesia:create_table(
-                    PositionCounterTable,
-                    [
-                        {attributes, [key, value]},
-                        {type, set}
-                    ]
-                )
-            of
-                {atomic, ok} ->
-                    %% Initialize global position counter to 0
-                    mnesia:dirty_write(
-                        PositionCounterTable, {PositionCounterTable, global_position, 0}
-                    ),
-                    ok;
-                {aborted, CounterReason} ->
-                    erlang:error(CounterReason)
-            end
+            error({incompatible_journal, Table})
     end.
 
 -spec stop() -> ok.
 stop() ->
+    _ = persistent_term:erase(?JOURNAL),
     ok.
 
--spec append(StreamId, ExpectedSequence, Events) ->
-    {ok, NewSequence} | {error, Reason}
-when
-    StreamId :: stream_id(),
-    ExpectedSequence :: es_contract_aggregate:revision(),
-    Events :: [event()],
-    NewSequence :: es_contract_aggregate:revision(),
-    Reason :: term().
-append(StreamId, ExpectedSequence, Events) ->
-    case es_contract_event_store:validate_append(StreamId, ExpectedSequence, Events) of
-        ok ->
-            case
-                mnesia:transaction(
-                    fun() -> persist_events_in_tx(StreamId, ExpectedSequence, Events) end
-                )
-            of
-                {atomic, Result} ->
-                    Result;
-                {aborted, Reason} ->
-                    {error, Reason}
+journal_id(Events, Positions, Lock) ->
+    case mnesia:read(Positions, global_position, Lock) of
+        [#journal_position{value = Id}] when is_reference(Id) ->
+            case mnesia:read(Events, journal_id, read) of
+                [#journal_row{value = Id}] -> Id;
+                _ -> mnesia:abort({incompatible_journal, Events})
             end;
-        {error, _} = Error ->
-            Error
+        _ ->
+            mnesia:abort({incompatible_journal, Positions})
     end.
 
-persist_events_in_tx(StreamId, ExpectedSequence, Events) ->
-    PositionCounterTable = position_counter_table_name(),
-    %% ponytail: global append lock; partition only with a commit-ordered log.
-    [{_, global_position, CurrentPosition}] = mnesia:read(
-        PositionCounterTable, global_position, write
-    ),
-    ActualSequence = stream_sequence(StreamId, ExpectedSequence),
-    case ExpectedSequence =:= ActualSequence of
-        false ->
-            {error, {wrong_expected_sequence, ExpectedSequence, ActualSequence}};
-        true ->
-            persist_at_sequence(PositionCounterTable, CurrentPosition, ExpectedSequence, Events)
-    end.
-
-persist_at_sequence(_PositionCounterTable, _CurrentPosition, ExpectedSequence, []) ->
-    {ok, ExpectedSequence};
-persist_at_sequence(PositionCounterTable, CurrentPosition, ExpectedSequence, Events) ->
-    NumEvents = length(Events),
-    NewPosition = CurrentPosition + NumEvents,
-    ok = mnesia:write(
-        PositionCounterTable, {PositionCounterTable, global_position, NewPosition}, write
-    ),
-    ok = persist_events_with_positions(Events, CurrentPosition),
-    {ok, ExpectedSequence + NumEvents}.
-
-%% A contiguous stream ends at N iff N exists (or is zero) and N+1 does not.
-%% Probe exact primary keys on the normal path; only conflicts need a scan.
-stream_sequence(StreamId, Expected) ->
-    case
-        (Expected =:= 0 orelse event_exists(StreamId, Expected)) andalso
-            not event_exists(StreamId, Expected + 1)
-    of
-        true ->
-            Expected;
-        false ->
-            Pattern = {event_record, '_', '$1', '$2', '_', '_'},
-            Guard = [{'=:=', '$1', {const, StreamId}}],
-            Sequences = mnesia:select(event_table_name(), [{Pattern, Guard, ['$2']}]),
-            lists:foldl(fun erlang:max/2, 0, Sequences)
-    end.
-
-event_exists(StreamId, Sequence) ->
-    case mnesia:read(event_table_name(), {StreamId, Sequence}, read) of
-        [] ->
-            false;
-        [Record] ->
-            case validate_record(Record) of
-                ok -> true;
-                {error, Reason} -> mnesia:abort({corrupted_event, Reason})
+%% Nested transactions would expose provisional success and let an outer
+%% coordinator commit after the apparent owner has finished.
+transaction(Lock, Fun) ->
+    case {mnesia:is_transaction(), persistent_term:get(?JOURNAL, undefined)} of
+        {true, _} ->
+            {error, {storage_failure, nested_transaction}};
+        {false, undefined} ->
+            {error, {storage_failure, journal_unavailable}};
+        {false, #{id := Id}} ->
+            Events = event_table_name(),
+            Positions = position_counter_table_name(),
+            Tx = fun() ->
+                Id = journal_id(Events, Positions, Lock),
+                Fun(Events, Positions)
+            end,
+            case mnesia:transaction(Tx) of
+                {atomic, Result} -> Result;
+                {aborted, {corrupted_event, _} = Error} when Lock =:= read -> {error, Error};
+                {aborted, Reason} -> {error, {storage_failure, Reason}}
             end
     end.
 
-persist_events_with_positions([], _Position) ->
-    ok;
-persist_events_with_positions([Event | Rest], Position) ->
-    {StreamId, Seq} = Id = es_contract_event_envelope:key(Event),
-    Record = #event_record{
-        key = Id,
-        stream_id = StreamId,
-        sequence = Seq,
-        position = Position,
-        event = Event
-    },
-    case mnesia:read(event_table_name(), Id, write) of
-        [_] ->
-            mnesia:abort(duplicate_event);
-        _ ->
-            ok = mnesia:write(event_table_name(), Record, write),
-            persist_events_with_positions(Rest, Position + 1)
+%% Map keys compare in exact term order even inside an ordered_set.
+scope(Stream) -> #{Stream => true}.
+
+-spec append(stream_id(), revision(), [event()]) -> {ok, revision()} | {error, term()}.
+append(Stream, Revision, Batch) ->
+    maybe
+        {ok, Id} ?= es_contract_event_store:validate_batch(Stream, Revision, Batch),
+        Scope = scope(Stream),
+        transaction(write, fun(Events, Positions) ->
+            Key = {command, Scope, Id},
+            case Id =/= undefined andalso committed(Events, Key) of
+                true ->
+                    {error, command_already_committed};
+                false ->
+                    append_locked(Events, Positions, Key, Revision, Batch)
+            end
+        end)
     end.
 
--spec fold(StreamId, Fun, Acc0, Range) -> {ok, Acc1} | {error, Reason} when
-    StreamId :: stream_id(),
-    Fun :: fun(
-        (
-            Event :: event(),
-            Sequence :: sequence(),
-            AccIn
-        ) -> AccOut
-    ),
-    Acc0 :: term(),
-    Range :: es_contract_range:range(),
-    Acc1 :: term(),
-    AccIn :: term(),
-    AccOut :: term(),
-    Reason :: term().
-fold(StreamId, FoldFun, InitialAcc, Range) when is_function(FoldFun, 3) ->
-    Pattern = {event_record, '_', '$1', '$2', '_', '_'},
-    Guards = [
-        {'=:=', '$1', {const, StreamId}},
-        {'>=', '$2', es_contract_range:lower_bound(Range)},
-        {'<', '$2', es_contract_range:upper_bound(Range)}
-    ],
-    fold_selected([{Pattern, Guards, ['$_']}], #event_record.sequence, FoldFun, InitialAcc).
+append_locked(Events, Positions, {command, Scope, _} = Key, Revision, Batch) ->
+    case revision(Events, Scope) of
+        Revision when Batch =:= [] ->
+            {ok, Revision};
+        Revision ->
+            First = last_position(Positions) + 1,
+            %% The position lock already excludes every journal reader and
+            %% writer. Avoid two additional lock-manager calls per event.
+            ok = mnesia:write_lock_table(Events),
+            ok = mnesia:write_lock_table(Positions),
+            ok = mnesia:write(Events, #journal_row{key = Key, value = true}, write),
+            End = publish(Events, Positions, Scope, Batch, First),
+            {ok, Revision + (End - First)};
+        Actual ->
+            {error, {wrong_expected_revision, Revision, Actual}}
+    end.
+
+publish(_, _, _, [], Pos) ->
+    Pos;
+publish(Events, Positions, Scope, [#{headers := #{sequence := Seq}} = Event | Rest], Pos) ->
+    Key = {Scope, Seq},
+    ok = mnesia:write(Events, #journal_row{key = Key, value = Event}, write),
+    ok = mnesia:write(Positions, #journal_position{key = Pos, value = Key}, write),
+    publish(Events, Positions, Scope, Rest, Pos + 1).
+
+-spec command_committed(stream_id(), es_contract_command_envelope:id()) ->
+    {ok, boolean()} | {error, term()}.
+command_committed(Stream, Id) ->
+    transaction(read, fun(Events, _) ->
+        {ok, committed(Events, {command, scope(Stream), Id})}
+    end).
+
+committed(Events, Key) ->
+    case mnesia:read(Events, Key, read) of
+        [] -> false;
+        [#journal_row{value = true}] -> true;
+        _ -> mnesia:abort({corrupted_event, Key})
+    end.
+
+-spec head(stream_id()) -> {ok, revision()} | {error, term()}.
+head(Stream) ->
+    transaction(read, fun(Events, _) -> {ok, revision(Events, scope(Stream))} end).
+
+revision(Events, Scope) ->
+    case last_sequence(Events, Scope) of
+        0 ->
+            0;
+        Seq ->
+            _ = event(Events, {Scope, Seq}),
+            Seq
+    end.
+
+last_sequence(Events, Scope) ->
+    case mnesia:prev(Events, {Scope, infinity}) of
+        {Scope, Seq} -> Seq;
+        _ -> 0
+    end.
+
+-spec global_head() -> {ok, position() | empty} | {error, term()}.
+global_head() ->
+    transaction(read, fun(_, Positions) ->
+        case last_position(Positions) of
+            -1 -> {ok, empty};
+            Pos -> {ok, Pos}
+        end
+    end).
+
+last_position(Positions) ->
+    case mnesia:prev(Positions, global_position) of
+        '$end_of_table' -> -1;
+        Pos when is_integer(Pos), Pos >= 0 -> Pos
+    end.
+
+-spec read_stream(stream_id(), es_contract_range:range(), pos_integer()) ->
+    {ok, [event()]} | {error, term()}.
+read_stream(Stream, Range, Limit) ->
+    read(scope(Stream), Range, Limit).
+
+-spec read_all(es_contract_range:range(), pos_integer()) ->
+    {ok, [{position(), event()}]} | {error, term()}.
+read_all(Range, Limit) ->
+    read(global, Range, Limit).
+
+read(_, _, Limit) when not is_integer(Limit) orelse Limit =< 0 ->
+    {error, {invalid_limit, Limit}};
+read(Scope, {From, To} = Range, Limit) when
+    is_integer(From) andalso From >= 0 andalso
+        (To =:= infinity orelse (is_integer(To) andalso To >= From))
+->
+    scan(Scope, Range, Limit);
+read(_, Range, _) ->
+    {error, {invalid_range, Range}}.
+
+scan(global, {From, To}, Limit) ->
+    transaction(read, fun(Events, Positions) ->
+        ok = mnesia:read_lock_table(Events),
+        End = min(To, last_position(Positions) + 1),
+        {ok, global_page(Events, Positions, From, End, min(Limit, End - From), [])}
+    end);
+scan(Scope, {From, To}, Limit) ->
+    transaction(read, fun(Events, _) ->
+        Start = max(1, From),
+        End = min(To, last_sequence(Events, Scope) + 1),
+        Count = min(Limit, End - Start),
+        {ok, stream_page(Events, Scope, Start, Count)}
+    end).
+
+stream_page(_, _, _, Count) when Count =< 0 ->
+    [];
+stream_page(Events, Scope, Seq, Count) ->
+    [event(Events, {Scope, Seq}) | stream_page(Events, Scope, Seq + 1, Count - 1)].
+
+global_page(_, _, From, To, Limit, Acc) when From >= To; Limit =:= 0 ->
+    lists:reverse(Acc);
+global_page(Events, Positions, From, To, Limit, Acc) ->
+    case mnesia:next(Positions, From - 1) of
+        Pos when is_integer(Pos), Pos < To ->
+            [#journal_position{value = Key}] = mnesia:read(Positions, Pos, read),
+            Item = {Pos, event(Events, Key)},
+            global_page(Events, Positions, Pos + 1, To, Limit - 1, [Item | Acc]);
+        _ ->
+            lists:reverse(Acc)
+    end.
+
+event(Events, Key) ->
+    case mnesia:read(Events, Key, read) of
+        [#journal_row{value = #{headers := #{stream_id := Stream, sequence := Seq}} = Event}] when
+            Key =:= {#{Stream => true}, Seq}
+        ->
+            case es_contract_event_envelope:validate(Event) of
+                ok -> Event;
+                {error, Reason} -> mnesia:abort({corrupted_event, Reason})
+            end;
+        _ ->
+            mnesia:abort({corrupted_event, Key})
+    end.
+
+-spec fold(
+    stream_id(), fun((event(), sequence(), term()) -> term()), term(), es_contract_range:range()
+) ->
+    {ok, term()} | {error, term()}.
+fold(Stream, Fun, Acc, Range) ->
+    reduce(scan(scope(Stream), Range, infinity), Fun, Acc).
+
+-spec fold_all(fun((event(), position(), term()) -> term()), term(), es_contract_range:range()) ->
+    {ok, term()} | {error, term()}.
+fold_all(Fun, Acc, Range) ->
+    reduce(scan(global, Range, infinity), Fun, Acc).
+
+%% Run consumer code once, outside Mnesia's retryable transaction.
+reduce({ok, Rows}, Fun, Acc) ->
+    Step = fun
+        ({Position, Event}, A) -> Fun(Event, Position, A);
+        (#{headers := #{sequence := Seq}} = Event, A) -> Fun(Event, Seq, A)
+    end,
+    {ok, lists:foldl(Step, Acc, Rows)};
+reduce({error, _} = Error, _, _) ->
+    Error.
 
 -spec store(snapshot()) -> ok | {error, es_contract_snapshot_store:store_error()}.
 store(Snapshot) ->
@@ -273,53 +388,6 @@ load_latest(StreamId, MaxRevision) when is_integer(MaxRevision), MaxRevision >= 
         {aborted, Reason} ->
             {error, {storage_failure, Reason}}
     end.
-
--spec fold_all(Fun, Acc0, Range) -> {ok, Acc1} | {error, Reason} when
-    Fun :: fun((Event :: event(), Position :: es_contract_event_store:position(), AccIn) -> AccOut),
-    Acc0 :: term(),
-    Range :: es_contract_range:range(),
-    Acc1 :: term(),
-    AccIn :: term(),
-    AccOut :: term(),
-    Reason :: term().
-fold_all(FoldFun, InitialAcc, Range) when is_function(FoldFun, 3) ->
-    Pattern = {event_record, '_', '_', '_', '$1', '_'},
-    Guards = [
-        {'>=', '$1', es_contract_range:lower_bound(Range)},
-        {'<', '$1', es_contract_range:upper_bound(Range)}
-    ],
-    fold_selected([{Pattern, Guards, ['$_']}], #event_record.position, FoldFun, InitialAcc).
-
-fold_selected(MatchSpec, Column, FoldFun, InitialAcc) ->
-    Query = fun() -> mnesia:select(event_table_name(), MatchSpec) end,
-    case mnesia:transaction(Query) of
-        {atomic, Records} ->
-            fold_records(lists:keysort(Column, Records), Column, FoldFun, InitialAcc);
-        {aborted, Reason} ->
-            {error, Reason}
-    end.
-
-fold_records([], _Column, _FoldFun, Acc) ->
-    {ok, Acc};
-fold_records([Record | Rest], Column, FoldFun, Acc) ->
-    case validate_record(Record) of
-        ok ->
-            Next = FoldFun(Record#event_record.event, element(Column, Record), Acc),
-            fold_records(Rest, Column, FoldFun, Next);
-        {error, Reason} ->
-            {error, {corrupted_event, Reason}}
-    end.
-
-validate_record(#event_record{
-    key = {StreamId, Sequence},
-    stream_id = StreamId,
-    sequence = Sequence,
-    position = Position,
-    event = #{headers := #{stream_id := StreamId, sequence := Sequence}} = Event
-}) when is_integer(Position), Position >= 0 ->
-    es_contract_event_envelope:validate(Event);
-validate_record(_) ->
-    {error, invalid_event_record}.
 
 %% Snapshots are disposable, so a snapshot table with another layout is recreated.
 %% A table holding any other record is never dropped.

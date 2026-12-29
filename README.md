@@ -363,7 +363,7 @@ stream, so a bound below it yields `not_found`.
 | --------------------------------------------------------------------------- | ---------- | ---------------------------------------------------------------------------------------------------------------------------------- | ------------ | ---------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
 | [ETS](https://www.erlang.org/doc/apps/stdlib/ets.html)       | ✅ Ready   | <img height="50" src="https://raw.githubusercontent.com/marwin1991/profile-technology-icons/refs/heads/main/icons/erlang.png" alt="ets-logo">     | Events + snapshots | In-memory tables backed by the BEAM VM, blazing-fast reads/writes, zero external dependencies. | Local development, benchmarks, ephemeral environments where latency matters more than durability. |
 | File (pedagogical)                                                          | ✅ Ready   | 📁                                                                                                                                  | Events + snapshots | Plain files (one Erlang term per line) under a configurable root dir, zero dependencies.        | Learning/teaching runs where you want to peek at persisted state without external services.       |
-| [Mnesia](https://www.erlang.org/docs/29/apps/mnesia/mnesia.html) | ✅ Ready   | <img height="50" src="https://raw.githubusercontent.com/marwin1991/profile-technology-icons/refs/heads/main/icons/erlang.png" alt="mnesia-logo">     | Events + snapshots | Distributed, transactional, and replicated storage built into Erlang/OTP.                      | Clusters that need lightweight distribution without introducing an external database.             |
+| [Mnesia](https://www.erlang.org/docs/29/apps/mnesia/mnesia.html) | ✅ Ready   | <img height="50" src="https://raw.githubusercontent.com/marwin1991/profile-technology-icons/refs/heads/main/icons/erlang.png" alt="mnesia-logo">     | Events + snapshots | Single-node, transactional RAM tables with coordinator recovery. | Volatile journals on one authoritative OTP node. |
 | [PostgreSQL](https://www.postgresql.org/)                                   | ✅ Ready   | <img height="50" src="https://raw.githubusercontent.com/marwin1991/profile-technology-icons/refs/heads/main/icons/postgresql.png" alt="postgresql-logo"> | Events + snapshots | Transactional event batches, durable global positions, indexed event metadata, and snapshots encoded as Erlang terms. | Docker deployments and production setups that rely on PostgreSQL.                                |
 | [MongoDB](https://www.mongodb.com/)                                         | 🛠️ Planned | <img height="50" src="https://raw.githubusercontent.com/marwin1991/profile-technology-icons/refs/heads/main/icons/mongodb.png" alt="mongodb-logo">    | Events + snapshots | Flexible document database with built-in replication and sharding.                             | Event streams that benefit from schemaless payload storage or multi-region clusters.              |
 
@@ -374,7 +374,7 @@ the per-stream replay index.
 
 Backends serialize append commits so a projection cannot checkpoint a later
 position before an earlier concurrent batch becomes visible. ETS uses a local
-append lock; Mnesia locks the position counter inside its transaction; PostgreSQL
+append lock; Mnesia locks the journal position record in its transaction; PostgreSQL
 uses a transaction-scoped advisory lock across connections and VMs. These locks
 prioritize correctness over write throughput.
 
@@ -403,6 +403,26 @@ Before calling `es_store_ets:stop/0` to acknowledge the loss and starting a
 fresh journal, stop the host and discard all external snapshots, read models
 and projection checkpoints, including file-backed ones. Never reuse them
 across journal lifetimes or VM restarts.
+
+#### Mnesia transactions and recovery
+
+`es_store_mnesia` supports the same direct reads, batch validation and command
+deduplication as ETS. Use one authoritative node with local `ram_copies`.
+The journal stores native Erlang terms with exact stream identity. Stop the
+host and back up old tables before switching. The previous event and counter
+layouts are rejected. Start with fresh tables, snapshots and checkpoints.
+Reopening the adapter preserves the journal while Mnesia stays up. Losing
+the RAM tables ends that journal; discard all derived state before starting
+another one.
+
+Call journal operations outside any enclosing Mnesia transaction. The caller
+locks the journal position record before checking membership and revision.
+A single transaction decides the events, global references and command key.
+Death before the decision leaves nothing to publish. After the decision,
+Mnesia can finish the transaction even after the caller dies. `head/1`
+takes a conflicting read lock, so it cannot return an unresolved prefix.
+A late replay after lock release rewrites only identical immutable rows:
+the greatest published stream and global keys cannot move backwards.
 
 #### PostgreSQL transactions and recovery
 

@@ -64,6 +64,7 @@ setup() ->
 
 teardown(RootDir) ->
     ok = es_store_ets:stop(),
+    ok = es_store_mnesia:stop(),
     clear_mnesia_tables(),
     mnesia:stop(),
     clear_backend_table_names(),
@@ -372,20 +373,20 @@ wrong_stream_id(Store) ->
     ),
     ?assertEqual(ok, stop_store(Store)).
 
-invalid(?ETS_STORE_CONTEXT, Reason) -> {error, {invalid_batch, Reason}};
-invalid(_, Reason) -> {error, Reason}.
+invalid(?FILE_STORE_CONTEXT, Reason) -> {error, Reason};
+invalid(_, Reason) -> {error, {invalid_batch, Reason}}.
 
-conflict(?ETS_STORE_CONTEXT, Expected, Actual) ->
-    {error, {wrong_expected_revision, Expected, Actual}};
+conflict(?FILE_STORE_CONTEXT, Expected, Actual) ->
+    {error, {wrong_expected_sequence, Expected, Actual}};
 conflict(_, Expected, Actual) ->
-    {error, {wrong_expected_sequence, Expected, Actual}}.
+    {error, {wrong_expected_revision, Expected, Actual}}.
 
 backend_rejects_invalid_direct_append({EventStore, _} = Store) ->
     ?assertEqual(ok, start_store(Store)),
     Expected =
         case Store of
-            ?ETS_STORE_CONTEXT -> invalid(Store, invalid_stream_or_revision);
-            _ -> {error, invalid_expected_sequence}
+            ?FILE_STORE_CONTEXT -> {error, invalid_expected_sequence};
+            _ -> invalid(Store, invalid_stream_or_revision)
         end,
     ?assertEqual(Expected, EventStore:append(?STREAM_A, -1, [])),
     ?assertEqual(ok, stop_store(Store)).
