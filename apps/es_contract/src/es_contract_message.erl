@@ -18,7 +18,7 @@
 -spec new(Type, Version, Payload) -> t(Type, Version, Payload) when
     Type :: type(), Version :: schema_version(), Payload :: payload().
 new(Type, Version, Payload) when
-    (is_atom(Type) orelse is_binary(Type)), is_integer(Version), Version > 0
+    (is_atom(Type) orelse is_binary(Type)) andalso is_integer(Version) andalso Version > 0
 ->
     #{type => Type, schema_version => Version, payload => Payload}.
 
@@ -30,15 +30,15 @@ schema_id(#{type := Type, schema_version := Version}) ->
 
 -spec validate(term()) -> ok | {error, validation_error()}.
 validate(#{type := Type, schema_version := Version, payload := _} = Message) when
-    map_size(Message) =:= 3,
-    (is_atom(Type) orelse is_binary(Type)),
-    is_integer(Version),
-    Version > 0
+    map_size(Message) =:= 3 andalso
+        (is_atom(Type) orelse is_binary(Type)) andalso
+        is_integer(Version) andalso
+        Version > 0
 ->
     ok;
-validate(#{schema_version := Version}) when not is_integer(Version); Version < 1 ->
+validate(#{schema_version := Version}) when not is_integer(Version) orelse Version < 1 ->
     {error, invalid_schema_version};
-validate(#{type := Type}) when not is_atom(Type), not is_binary(Type) ->
+validate(#{type := Type}) when not is_atom(Type) andalso not is_binary(Type) ->
     {error, invalid_message_type};
 validate(_) ->
     {error, invalid_message_fields}.

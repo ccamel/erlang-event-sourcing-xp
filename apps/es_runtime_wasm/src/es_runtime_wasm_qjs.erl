@@ -153,7 +153,8 @@ encode(Value, Encode) when
     is_boolean(Value);
     Value =:= null;
     ?IS_JSON_NUMBER(Value);
-    is_list(Value), length(Value) >= 0
+    %% Only a proper list: `length/1` fails the guard otherwise.
+    is_integer(length(Value))
 ->
     json:encode_value(Value, Encode);
 encode(Value, _) ->
@@ -169,10 +170,12 @@ script(Source, InputJson) ->
             "try {\n"
             "  print(JSON.stringify(result, function (key, value) {\n"
             "    const type = typeof value;\n"
-            "    if (value !== this[key] || type === 'undefined' || type === 'function' || type === 'symbol' ||\n"
+            "    if (value !== this[key] || type === 'undefined' || type === 'function' ||\n"
+            "        type === 'symbol' ||\n"
             "        (type === 'number' && (!Number.isFinite(value) || Object.is(value, -0))) ||\n"
             "        (value && type === 'object' && !Array.isArray(value) &&\n"
-            "         Object.getPrototypeOf(value) !== null && Object.getPrototypeOf(value) !== Object.prototype))\n"
+            "         Object.getPrototypeOf(value) !== null &&\n"
+            "         Object.getPrototypeOf(value) !== Object.prototype))\n"
             "      throw new TypeError('unsupported JSON value for ' + key);\n"
             "    return value;\n"
             "  }));\n"

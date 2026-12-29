@@ -5,7 +5,7 @@ Omit `expected_revision` for no precondition; zero requires an empty stream.
 """.
 
 -export([new/2, new/3, validate/1]).
--export_type([id/0, headers/0, options/0, t/0, t/1, t/2]).
+-export_type([id/0, headers/0, options/0, t/0, t/1, t/2, validation_error/0]).
 
 -type id() :: <<_:128>>.
 -type headers() :: #{

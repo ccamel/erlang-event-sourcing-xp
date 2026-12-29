@@ -27,7 +27,7 @@ digest of the exact stream ID, replaced atomically and verified like the log.
 ]).
 
 -export_type([
-    event/0, stream_id/0, sequence/0, timestamp/0, snapshot/0, snapshot_data/0
+    event/0, stream_id/0, sequence/0, revision/0, timestamp/0, snapshot/0, snapshot_data/0
 ]).
 
 -type stream_id() :: es_contract_stream:id().

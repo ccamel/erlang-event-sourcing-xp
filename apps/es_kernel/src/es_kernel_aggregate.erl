@@ -393,8 +393,8 @@ maybe_save_snapshot(
 maybe_save_snapshot(_) ->
     ok.
 
--spec save_snapshot(undefined | es_contract_domain:result(es_contract_snapshot:version()), state()) ->
-    ok.
+-spec save_snapshot(Version, state()) -> ok when
+    Version :: undefined | es_contract_domain:result(es_contract_snapshot:version()).
 save_snapshot(undefined, _) ->
     ok;
 save_snapshot(

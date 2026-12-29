@@ -58,7 +58,9 @@ start() ->
     StreamSequenceTable = stream_sequence_table_name(),
     case {ets:info(EventTable, type), ets:info(EventTable, keypos)} of
         {undefined, undefined} ->
-            EventTable = ets:new(EventTable, [set, named_table, public, {keypos, #event_record.key}]),
+            EventTable = ets:new(
+                EventTable, [set, named_table, public, {keypos, #event_record.key}]
+            ),
             ok;
         {set, #event_record.key} ->
             ok;
