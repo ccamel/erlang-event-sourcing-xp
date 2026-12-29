@@ -90,10 +90,9 @@ handle_post(Action, Req0) when Action =:= deposit; Action =:= withdraw ->
     AccountId = cowboy_req:binding(id, Req0),
     case read_amount(Req0) of
         {ok, Amount, Req1} ->
-            Command = es_contract_command:new(
-                bank_account, Action, AccountId, 0, #{}, #{amount => Amount}
-            ),
-            reply_dispatch(es_kernel:dispatch(Command), Req1);
+            Command = es_contract_command:new(Action, 1, #{amount => Amount}),
+            Envelope = es_contract_command_envelope:new({bank_account, AccountId}, Command),
+            reply_dispatch(es_kernel:dispatch(Envelope), Req1);
         {error, Req1} ->
             reply_json(400, #{error => <<"invalid_request">>}, Req1)
     end;

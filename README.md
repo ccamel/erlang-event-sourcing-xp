@@ -75,16 +75,9 @@ io:format(" -> ~p~n", [Started]),
 AccountId = <<"123">>,
 
 Dispatch = fun(Type, Amount) ->
-    Command =
-        es_contract_command:new(
-            bank_account,
-            Type,
-            AccountId,
-            0,
-            #{},
-            #{amount => Amount}
-        ),
-    es_kernel:dispatch(Command)
+    Command = es_contract_command:new(Type, 1, #{amount => Amount}),
+    Envelope = es_contract_command_envelope:new({bank_account, AccountId}, Command),
+    es_kernel:dispatch(Envelope)
 end,
 
 io:format("[2] deposit $100~n", []),
@@ -195,32 +188,52 @@ with `ExpectedSequence`, including for empty batches. On mismatch it returns
 of the batch. Successful appends return `{ok, Expected + length(Events)}`.
 Malformed/noncontiguous batches are rejected; there is no unconditional append.
 
-Aggregates use their last applied sequence as the expected version, not the
-command's `sequence` field. On a conflict, the aggregate catches up with committed
+Aggregates always append against their last applied sequence, independently
+of caller preconditions. On a conflict, the aggregate catches up with committed
 events. If they contain the submitted command ID, it returns `ok`; otherwise, it
 returns the conflict without retrying the command. Other append errors are
 returned without applying events. The example HTTP API maps version conflicts
 to `409` with `expected` and `actual` fields.
 
-`es_contract_command:new/6` gives each command an opaque, random 128-bit binary
-`id` at the top level. The kernel rejects commands without a valid ID.
-Every event emitted by a command carries that ID as `metadata.command_id`, so
-consumers can trace it back to the originating command. Historical events and
-events written directly without a command may lack this metadata key.
+#### Command envelopes
 
-Command `metadata` and `tags` are copied into each emitted event for every domain
-runtime. The kernel takes precedence for `metadata.command_id` and `metadata.timestamp`.
-To retry, resubmit the original command unchanged. The kernel deduplicates by
-`{StreamId, CommandId}`, not by the domain `sequence`, and does not compare
-payloads. Once the command's events are committed, retries return `ok` without
-appending another batch. A rejection or a success without events leaves no
-record; retrying those commands evaluates them again.
+`es_contract_command:new/3` describes the intent. Its arguments are the command
+type, an explicit positive schema version and the payload. Address it to an
+aggregate with `es_contract_command_envelope:new/2` or supply options with `new/3`:
+
+```erlang
+Command = es_contract_command:new(deposit, 1, #{amount => 100}),
+Envelope = es_contract_command_envelope:new(
+    {bank_account, <<"123">>}, Command,
+    #{expected_revision => 0, metadata => #{tags => [<<"audit">>]}}
+),
+es_kernel:dispatch(Envelope).
+```
+
+- `headers` contains `aggregate`, a supplied or randomly generated 128-bit binary
+  `id`, and an optional `expected_revision`. Omit the revision to impose no
+  precondition. `0` requires an empty stream; a positive integer requires that
+  exact revision. A mismatch returns `{error, {precondition_failed, Expected, Actual}}`.
+- `metadata` defaults to `#{}`. Keys must be atoms or binaries. Each event
+  receives this map unchanged, including any tags. Command provenance and the
+  kernel clock are separate: `headers.command_id` and `headers.recorded_at`.
+- `data` is the only command argument seen by a native domain or guest:
+  exactly `type`, `schema_version` and `payload`.
+
+Direct maps have the same requirements. Unknown envelope, header or message
+fields, including the old command `sequence`, and an explicit `undefined`
+revision fail before routing with `{error, {invalid_command_envelope, Reason}}`.
+
+Retry by resubmitting the original envelope unchanged. The kernel checks
+`{StreamId, CommandId}` before the revision precondition, without comparing
+payloads. A committed ID returns `ok` without another decision or append.
+A rejection or success without events leaves no record; retrying evaluates
+the command again.
 
 Each aggregate rebuilds an in-memory index of committed command IDs by scanning
 its stream on startup, including events before any snapshot. The index grows
 with the number of distinct committed IDs. Snapshots still avoid applying
-earlier events to the domain state. No event store or snapshot format changes
-are required.
+earlier events to the domain state.
 
 #### Projections
 
@@ -346,7 +359,7 @@ Setting `snapshot_interval => 0` (default) disables automatic snapshotting.
 | [MongoDB](https://www.mongodb.com/)                                         | 🛠️ Planned | <img height="50" src="https://raw.githubusercontent.com/marwin1991/profile-technology-icons/refs/heads/main/icons/mongodb.png" alt="mongodb-logo">    | Events + snapshots | Flexible document database with built-in replication and sharding.                             | Event streams that benefit from schemaless payload storage or multi-region clusters.              |
 
 PostgreSQL retains the complete event as an Erlang term in `BYTEA` for replay,
-and exposes `aggregate_type`, `event_type`, and `metadata.timestamp` as indexed
+and exposes `aggregate_type`, `event_type`, and the recording time as indexed
 columns for inspection. The unique `(stream_id, sequence)` constraint is also
 the per-stream replay index.
 
@@ -394,16 +407,17 @@ sequenceDiagram
     participant Agg as es_kernel_aggregate
     participant DomainModule as Domain runtime
 
-    User ->> Kernel: es_kernel:dispatch(Command)
-    Kernel ->> AggMgr: gen_server:call(?MODULE, Command)
+    User ->> Kernel: es_kernel:dispatch(Envelope)
+    Kernel ->> AggMgr: route validated envelope
 
     alt aggregate not running
         AggMgr ->> AggSup: start_aggregate(Type, Id, Store, Opts)
         AggSup -->> AggMgr: {ok, Pid}
     end
 
-    AggMgr -) Agg: forward command without waiting
-    Agg ->> DomainModule: handle_command(Command, State)
+    AggMgr -) Agg: forward envelope without waiting
+    Agg ->> Agg: check command ID, then expected revision
+    Agg ->> DomainModule: handle_command(Data, State)
     Agg ->> Agg: persist_events(Store, Events)
 
     loop For each Event
@@ -581,7 +595,7 @@ Setting `snapshot_interval => 0` (the default) disables automatic snapshotting.
 
 ### Aggregate Manager
 
-The _aggregate manager_ is a [gen_server](https://www.erlang.org/doc/apps/stdlib/gen_server.html) started by `es_kernel_sup` and registered as `es_kernel_mgr_aggregate`. It routes `es_contract_command:t()` to the right aggregate process, spins up instances via the dynamic supervisor, and monitors them to keep its registry clean. The store context is taken from the `es_kernel` application environment, and the public entrypoint `es_kernel:dispatch/1` forwards to this singleton.
+The _aggregate manager_ is a [gen_server](https://www.erlang.org/doc/apps/stdlib/gen_server.html) started by `es_kernel_sup` and registered as `es_kernel_mgr_aggregate`. It routes `es_contract_command_envelope:t()` to the right aggregate process, spins up instances via the dynamic supervisor, and monitors them to keep its registry clean. The store context is taken from the `es_kernel` application environment, and the public entrypoint `es_kernel:dispatch/1` forwards to this singleton.
 
 The manager is responsible for:
 
@@ -593,7 +607,7 @@ The manager is responsible for:
 
 The aggregate manager maintains a mapping of `{AggregateType, AggregateId}` to aggregate process PIDs. When a command is received (typically via `es_kernel:dispatch/1`):
 
-1. It extracts the `aggregate_type` and `aggregate_id` from the command map.
+1. It reads `{AggregateType, AggregateId}` from `headers.aggregate`.
 2. The `aggregate_type` is resolved to its registered domain descriptor via `es_kernel_registry`.
 3. The internal `pids` map is checked for an existing aggregate instance.
 4. If none exists, the manager asks `es_kernel_aggregate_sup` to start the aggregate, monitors the new PID, and stores it in the registry.

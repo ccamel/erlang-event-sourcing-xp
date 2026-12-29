@@ -22,7 +22,6 @@ Both may be the same module if it implements both event and snapshot storage.
     store/2,
     load_latest/2,
     new_snapshot/5,
-    new_event/8,
     new_event/6
 ]).
 
@@ -163,44 +162,7 @@ retrieve_events(StoreContext, StreamId, Range) ->
     end.
 
 -doc """
-Creates a new event map.
-
-- StreamId is the unique identifier for the stream.
-- AggregateType is the aggregate type to which the event belongs.
-- Type is the type of the event.
-- Sequence is the sequence number of the event in the stream.
-- Tags is a list of tags associated with the event.
-- Timestamp is the timestamp when the event occurred.
-- Metadata is additional contextual information for the event.
-- Payload is the actual data of the event.
-
-The timestamp is stored inside the metadata map under the `timestamp` key, so callers
-can access it uniformly through metadata.
-""".
--spec new_event(
-    StreamId :: es_contract_event:stream_id(),
-    AggregateType :: es_contract_event:aggregate_type(),
-    Type :: es_contract_event:type(),
-    Seq :: es_contract_event:sequence(),
-    Tags :: es_contract_event:tags(),
-    Timestamp :: non_neg_integer(),
-    Metadata :: es_contract_event:metadata(),
-    Payload :: es_contract_event:payload()
-) ->
-    es_contract_event:t().
-new_event(StreamId, AggregateType, Type, Sequence, Tags, Timestamp, Metadata, Payload) ->
-    Event0 = es_contract_event:new(
-        AggregateType,
-        Type,
-        StreamId,
-        Sequence,
-        Metadata#{timestamp => Timestamp},
-        Payload
-    ),
-    es_contract_event:with_tags(Tags, Event0).
-
--doc """
-Creates a new event, defaulting tags to `[]` and metadata to `#{}`.
+Create an event for a direct append without an originating command.
 """.
 -spec new_event(
     StreamId :: es_contract_event:stream_id(),
@@ -212,7 +174,9 @@ Creates a new event, defaulting tags to `[]` and metadata to `#{}`.
 ) ->
     es_contract_event:t().
 new_event(StreamId, AggregateType, Type, Sequence, Timestamp, Payload) ->
-    new_event(StreamId, AggregateType, Type, Sequence, [], Timestamp, #{}, Payload).
+    es_contract_event:new(
+        AggregateType, Type, StreamId, Sequence, #{timestamp => Timestamp}, Payload
+    ).
 
 -doc """
 Create a snapshot map.

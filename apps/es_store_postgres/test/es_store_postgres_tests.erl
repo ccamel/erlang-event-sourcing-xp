@@ -25,7 +25,11 @@ teardown(_StreamId) ->
     unset_store_configuration().
 
 store_contract(StreamId) ->
-    Event1 = event(StreamId, 1, created, #{correlation_id => <<"postgres-round-trip">>}),
+    Metadata = #{correlation_id => <<"postgres-round-trip">>, timestamp => <<"business time">>},
+    Envelope = es_contract_command_envelope:new(
+        StreamId, es_contract_command:new(create, 1, #{}), #{metadata => Metadata}
+    ),
+    Event1 = es_contract_event:from_command(Envelope, created, 1, 1, #{}),
     LegacyEvent1 = maps:remove(id, Event1#{event_id => maps:get(id, Event1)}),
     Event2 = event(StreamId, 2, updated),
     Event3 = event(StreamId, 3, <<"archived">>),
@@ -143,16 +147,8 @@ test_connection_options() ->
     ].
 
 event(StreamId, Sequence, Type) ->
-    event(StreamId, Sequence, Type, #{}).
-
-event(StreamId, Sequence, Type, Context) ->
     es_contract_event:new(
-        postgres_store_test,
-        Type,
-        StreamId,
-        Sequence,
-        #{timestamp => Sequence, context => Context},
-        #{}
+        postgres_store_test, Type, StreamId, Sequence, #{timestamp => Sequence}, #{}
     ).
 
 indexed_event_fields(StreamId) ->

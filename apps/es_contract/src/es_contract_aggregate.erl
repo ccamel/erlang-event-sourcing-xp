@@ -13,8 +13,12 @@ Implementers are responsible for:
 - Identifying the event type for a payload (`event_type/1`)
 """.
 
--export_type([aggregate_state/0]).
+-export_type([type/0, id/0, identity/0, revision/0, aggregate_state/0]).
 
+-type type() :: atom().
+-type id() :: term().
+-type identity() :: {type(), id()}.
+-type revision() :: non_neg_integer().
 -type aggregate_state() :: term().
 
 -doc """
@@ -40,7 +44,7 @@ Validate a command against the current aggregate state and return:
 
 This function should be pure and side-effect free.
 
-- Command is the incoming domain command.
+- Command is the versioned message only, without headers or metadata.
 - State is the current aggregate state.
 """.
 -callback handle_command(Command, State) ->

@@ -40,6 +40,7 @@ The same descriptor must always produce the same initial state.
 
 -doc """
 Decide a command against current state without changing that state.
+Forward only `type`, `schema_version` and `payload` to the guest.
 Return zero or more event payloads to persist and apply, or reject with a reason.
 """.
 -callback handle_command(Domain, Command, State) ->

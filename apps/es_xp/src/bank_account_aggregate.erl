@@ -12,16 +12,20 @@ init() ->
 event_type(#{type := Type}) ->
     Type.
 
-handle_command(#{type := deposit, payload := #{amount := Amount}}, _) when Amount > 0 ->
-    {ok, [#{type => deposited, amount => Amount}]};
-handle_command(#{type := withdraw, payload := #{amount := Amount}}, #{balance := Balance}) when
-    Amount > 0,
-    Amount =< Balance
+handle_command(#{type := Type, schema_version := 1, payload := #{amount := Amount}}, State) when
+    Amount > 0
 ->
-    {ok, [#{type => withdrawn, amount => Amount}]};
-handle_command(#{type := withdraw, payload := #{amount := Amount}}, _) when Amount > 0 ->
-    {error, insufficient_funds};
+    decide(Type, Amount, State);
 handle_command(_, _) ->
+    {error, invalid_command}.
+
+decide(deposit, Amount, _) ->
+    {ok, [#{type => deposited, amount => Amount}]};
+decide(withdraw, Amount, #{balance := Balance}) when Amount =< Balance ->
+    {ok, [#{type => withdrawn, amount => Amount}]};
+decide(withdraw, _, _) ->
+    {error, insufficient_funds};
+decide(_, _, _) ->
     {error, invalid_command}.
 
 apply_event(#{type := deposited, amount := Amount}, #{balance := Bal}) ->

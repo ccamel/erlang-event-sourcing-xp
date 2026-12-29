@@ -29,10 +29,7 @@ init(Domain) ->
 handle_command(Domain, Command, State) ->
     Input = #{
         <<"op">> => <<"decide">>,
-        <<"command">> => #{
-            <<"type">> => maps:get(type, Command),
-            <<"payload">> => maps:get(payload, Command)
-        },
+        <<"command">> => Command,
         <<"state">> => State
     },
     case invoke(Domain, Input) of

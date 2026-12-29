@@ -21,17 +21,17 @@
 -type aggregate_state() :: es_contract_aggregate:aggregate_state().
 
 -record(state, {
-    aggregate_type :: es_contract_event:aggregate_type(),
+    aggregate_type :: es_contract_aggregate:type(),
     domain :: es_contract_domain:descriptor(),
     store :: es_kernel_store:store_context(),
-    aggregate_id :: es_contract_command:aggregate_id(),
+    aggregate_id :: es_contract_aggregate:id(),
     state :: aggregate_state(),
     sequence = ?SEQUENCE_ZERO :: non_neg_integer(),
     timeout = ?INACTIVITY_TIMEOUT :: timeout(),
     now_fun :: fun(() -> non_neg_integer()),
     timer_ref = undefined :: reference() | undefined,
     snapshot_interval = 0 :: non_neg_integer(),
-    command_ids = #{} :: #{es_contract_command:id() => true}
+    command_ids = #{} :: #{es_contract_command_envelope:id() => true}
 }).
 
 -opaque state() :: #state{}.
@@ -48,8 +48,8 @@ Starts an aggregate process for a given aggregate type and aggregate ID.
 The aggregate type is resolved to its registered domain implementation in `init/1`.
 """.
 -spec start_link(AggregateType, AggId, StoreContext, Opts) -> gen_server:start_ret() when
-    AggregateType :: es_contract_event:aggregate_type(),
-    AggId :: es_contract_command:aggregate_id(),
+    AggregateType :: es_contract_aggregate:type(),
+    AggId :: es_contract_aggregate:id(),
     StoreContext :: es_kernel_store:store_context(),
     Opts ::
         #{
@@ -64,8 +64,8 @@ start_link(AggregateType, AggId, StoreContext, Opts) ->
 Starts an aggregate process with default options.
 """.
 -spec start_link(
-    AggregateType :: es_contract_event:aggregate_type(),
-    AggId :: es_contract_command:aggregate_id(),
+    AggregateType :: es_contract_aggregate:type(),
+    AggId :: es_contract_aggregate:id(),
     StoreContext :: es_kernel_store:store_context()
 ) ->
     gen_server:start_ret().
@@ -84,12 +84,12 @@ returns the conflict without retrying the command.
 
 The call waits for the aggregate reply; runtimes must bound external execution.
 """.
--spec execute(Pid, Command) -> ok | {error, Reason} when
-    Pid :: pid(),
-    Command :: es_contract_command:t(),
-    Reason :: term().
-execute(Pid, Command) ->
-    gen_server:call(Pid, Command, infinity).
+-spec execute(pid(), es_contract_command_envelope:t()) -> ok | {error, term()}.
+execute(Pid, Envelope) ->
+    case es_contract_command_envelope:validate(Envelope) of
+        ok -> gen_server:call(Pid, Envelope, infinity);
+        {error, Reason} -> {error, {invalid_command_envelope, Reason}}
+    end.
 -doc """
 Initializes the aggregate process.
 
@@ -100,8 +100,8 @@ Options control inactivity timeout, time source, and snapshot interval.
 -spec init(
     {AggregateType, AggregateId, StoreContext, Opts}
 ) -> {ok, state()} when
-    AggregateType :: es_contract_event:aggregate_type(),
-    AggregateId :: es_contract_command:aggregate_id(),
+    AggregateType :: es_contract_aggregate:type(),
+    AggregateId :: es_contract_aggregate:id(),
     StoreContext :: es_kernel_store:store_context(),
     Opts :: #{
         timeout => timeout(),
@@ -201,11 +201,12 @@ replay(
     end.
 
 -spec remember_command(es_contract_event:t(), Ids) -> Ids when
-    Ids :: #{es_contract_command:id() => true}.
-remember_command(#{metadata := #{command_id := <<_:128>> = Id}}, Seen) ->
-    Seen#{Id => true};
-remember_command(_Event, Seen) ->
-    Seen.
+    Ids :: #{es_contract_command_envelope:id() => true}.
+remember_command(Event, Seen) ->
+    case es_contract_event:command_id(Event) of
+        undefined -> Seen;
+        Id -> Seen#{Id => true}
+    end.
 
 -doc """
 Handles synchronous commands sent to the aggregate.
@@ -213,10 +214,10 @@ Handles synchronous commands sent to the aggregate.
 Processes the command, updates state and sequence if needed, and
 returns `ok` or `{error, Reason}` to the caller.
 """.
--spec handle_call(Command :: es_contract_command:t(), From :: {pid(), term()}, State :: state()) ->
+-spec handle_call(es_contract_command_envelope:t(), gen_server:from(), state()) ->
     {reply, ok, state()} | {reply, {error, term()}, State :: state()}.
-handle_call(Command, _From, State) ->
-    {Result, NewState} = dispatch_command(Command, State),
+handle_call(Envelope, _From, State) ->
+    {Result, NewState} = dispatch_command(Envelope, State),
     {reply, Result, NewState}.
 
 -doc """
@@ -225,10 +226,15 @@ Handles asynchronous commands sent to the aggregate.
 Processes the command and updates state and sequence if needed without
 replying to the caller.
 """.
--spec handle_cast(Command :: es_contract_command:t(), State :: state()) -> {noreply, state()}.
-handle_cast(Command, State) ->
-    {_Result, NewState} = dispatch_command(Command, State),
-    {noreply, NewState}.
+-spec handle_cast(term(), state()) -> {noreply, state()}.
+handle_cast(Envelope, State) ->
+    case es_contract_command_envelope:validate(Envelope) of
+        ok ->
+            {_Result, NewState} = dispatch_command(Envelope, State),
+            {noreply, NewState};
+        {error, _} ->
+            {noreply, State}
+    end.
 
 terminate(_Reason, _State) ->
     ok.
@@ -264,11 +270,11 @@ install_passivation(Timeout, TimerRef) ->
         end,
     erlang:send_after(Timeout, self(), passivate).
 
--spec dispatch_command(es_contract_command:t(), state()) ->
+-spec dispatch_command(es_contract_command_envelope:t(), state()) ->
     {ok | {error, term()}, state()}.
-dispatch_command(Command, State) ->
+dispatch_command(Envelope, State) ->
     Timer = install_passivation(State#state.timeout, State#state.timer_ref),
-    case process_command(Command, State#state{timer_ref = Timer}) of
+    case process_command(Envelope, State#state{timer_ref = Timer}) of
         {{error, Reason}, _} = Rejected ->
             StreamId = {State#state.aggregate_type, State#state.aggregate_id},
             logger:info("Command failed for aggregate ~p: ~p", [StreamId, Reason]),
@@ -277,38 +283,37 @@ dispatch_command(Command, State) ->
             Succeeded
     end.
 
--spec process_command(es_contract_command:t(), state()) ->
+-spec process_command(es_contract_command_envelope:t(), state()) ->
     {ok | {error, term()}, state()}.
-process_command(#{id := <<_:128>> = CommandId} = Command, #state{command_ids = Ids} = State) ->
-    case is_map_key(CommandId, Ids) of
-        true -> {ok, State};
-        false -> decide(Command, CommandId, State)
-    end;
-process_command(_Command, State) ->
-    {{error, invalid_command}, State}.
+process_command(
+    #{headers := #{aggregate := Target, id := CommandId} = Headers} = Envelope,
+    #state{aggregate_type = Type, aggregate_id = Id, command_ids = Ids, sequence = Revision} = State
+) ->
+    case Headers of
+        _ when Target =/= {Type, Id} ->
+            {{error, {aggregate_identity_mismatch, {Type, Id}, Target}}, State};
+        _ when is_map_key(CommandId, Ids) ->
+            {ok, State};
+        #{expected_revision := Expected} when Expected =/= Revision ->
+            check_rejected_command(
+                CommandId, {error, {precondition_failed, Expected, Revision}}, State
+            );
+        _ ->
+            decide(Envelope, CommandId, State)
+    end.
 
--spec decide(es_contract_command:t(), es_contract_command:id(), state()) ->
+-spec decide(es_contract_command_envelope:t(), es_contract_command_envelope:id(), state()) ->
     {ok | {error, term()}, state()}.
 decide(
-    Command,
+    #{data := Command} = Envelope,
     CommandId,
-    #state{
-        aggregate_type = Type,
-        aggregate_id = Id,
-        domain = Domain,
-        store = Store,
-        state = DomainState,
-        sequence = Sequence,
-        now_fun = NowFun,
-        command_ids = Seen
-    } = State
+    #state{domain = Domain, state = DomainState, sequence = Sequence, command_ids = Seen} = State
 ) ->
-    Stream = {Type, Id},
     case es_kernel_domain:handle_command(Domain, Command, DomainState) of
         {ok, []} ->
             {ok, State};
         {ok, Payloads} when is_list(Payloads) ->
-            case persist_events(Payloads, {Domain, Store, Stream, Sequence, NowFun}, Command) of
+            case persist_events(Payloads, Envelope, State) of
                 {ok, NewSequence} ->
                     NewDomainState = lists:foldl(
                         fun(Payload, Acc) -> es_kernel_domain:apply_event(Domain, Payload, Acc) end,
@@ -335,7 +340,7 @@ decide(
             check_rejected_command(CommandId, Error, State)
     end.
 
--spec check_rejected_command(es_contract_command:id(), {error, term()}, state()) ->
+-spec check_rejected_command(es_contract_command_envelope:id(), {error, term()}, state()) ->
     {ok | {error, term()}, state()}.
 check_rejected_command(
     CommandId,
@@ -343,9 +348,8 @@ check_rejected_command(
     #state{store = Store, aggregate_type = Type, aggregate_id = Id, sequence = Sequence} = State
 ) ->
     %% A stale aggregate can reject a command that another writer already committed.
-    Find = fun
-        (#{metadata := #{command_id := Seen}}, _, _) when Seen =:= CommandId -> true;
-        (_, _, Found) -> Found
+    Find = fun(Event, _, Found) ->
+        Found orelse es_contract_event:command_id(Event) =:= CommandId
     end,
     From = Sequence + 1,
     case
@@ -356,38 +360,22 @@ check_rejected_command(
         {error, _} = Error -> {Error, State}
     end.
 
--spec persist_events(
-    PayloadEvents :: [es_contract_event:payload()],
-    {
-        Domain :: es_contract_domain:descriptor(),
-        StoreContext :: es_kernel_store:store_context(),
-        StreamId :: es_contract_event:stream_id(),
-        Sequence0 :: es_contract_event:sequence(),
-        NowFun :: fun(() -> non_neg_integer())
-    },
-    es_contract_command:t()
-) -> {ok, es_contract_event:sequence()} | {error, term()}.
-persist_events(PayloadEvents, {Domain, StoreContext, StreamId, Sequence0, NowFun}, Command) ->
-    Tags = maps:get(tags, Command, []),
-    Metadata = es_contract_event:metadata_from_command(Command),
-    {AggregateType, _AggregateId} = StreamId,
+-spec persist_events([es_contract_event:payload()], es_contract_command_envelope:t(), state()) ->
+    {ok, es_contract_event:sequence()} | {error, term()}.
+persist_events(
+    PayloadEvents,
+    #{headers := #{aggregate := StreamId}} = Envelope,
+    #state{domain = Domain, store = StoreContext, sequence = Sequence0, now_fun = NowFun}
+) ->
     {Events, _} =
         lists:mapfoldl(
             fun(PayloadEvent, SequenceN) ->
                 Now = NowFun(),
                 SequenceN1 = SequenceN + 1,
                 EventType = es_kernel_domain:event_type(Domain, PayloadEvent),
-                Event =
-                    es_kernel_store:new_event(
-                        StreamId,
-                        AggregateType,
-                        EventType,
-                        SequenceN1,
-                        Tags,
-                        Now,
-                        Metadata,
-                        PayloadEvent
-                    ),
+                Event = es_contract_event:from_command(
+                    Envelope, EventType, SequenceN1, Now, PayloadEvent
+                ),
                 {Event, SequenceN1}
             end,
             Sequence0,

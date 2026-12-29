@@ -50,15 +50,9 @@ io:format("~n[1] starting the Erlang event-sourcing stack~n", []),
 
 CampaignId = <<"autumn-2026">>,
 Dispatch = fun(Type, Payload) ->
-    Command = es_contract_command:new(
-        promotion_campaign,
-        Type,
-        CampaignId,
-        0,
-        #{},
-        Payload
-    ),
-    es_kernel:dispatch(Command)
+    Command = es_contract_command:new(Type, 1, Payload),
+    Envelope = es_contract_command_envelope:new({promotion_campaign, CampaignId}, Command),
+    es_kernel:dispatch(Envelope)
 end,
 
 io:format("[2] open a campaign with a 1000 credit budget~n", []),

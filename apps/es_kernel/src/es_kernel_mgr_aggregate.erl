@@ -3,10 +3,8 @@
 Singleton aggregate manager for the event sourcing kernel.
 
 This module implements a `gen_server` that manages all event-sourced
-aggregates. It routes commands to aggregate processes based on the
-`aggregate_type` and `aggregate_id` carried by the command and
-ensures that each `{aggregate_type, aggregate_id}` pair is handled by at most one
-aggregate process at a time.
+aggregates. It routes envelopes by `headers.aggregate` and tracks one
+aggregate process per identity.
 
 The manager is registered as a singleton and started by the application
 supervisor.
@@ -33,7 +31,7 @@ supervisor.
             now_fun => fun(() -> non_neg_integer()),
             snapshot_interval => non_neg_integer()
         },
-    pids :: #{es_contract_command:target() => pid()},
+    pids :: #{es_contract_aggregate:identity() => pid()},
     requests :: gen_server:request_id_collection()
 }).
 
@@ -75,7 +73,7 @@ stop(ServerRef) ->
 Dispatches a command to the appropriate aggregate instance.
 
 - ServerRef is the pid or registered name of the manager process.
-- Command is the command to dispatch.
+- Envelope carries the target identity and versioned command.
 
 Returns `ok` on success, or `{error, Reason}` if routing or execution fails.
 If the target aggregate dies during the call, returns `{error, {aggregate_down, Reason}}`
@@ -83,12 +81,12 @@ and evicts the stale PID so a subsequent dispatch will start a fresh aggregate.
 
 The call waits for the aggregate reply; runtimes must bound external execution.
 """.
--spec dispatch(ServerRef, Command) -> ok | {error, Reason} when
-    ServerRef :: gen_server:server_ref(),
-    Command :: es_contract_command:t(),
-    Reason :: term().
-dispatch(ServerRef, Command) ->
-    gen_server:call(ServerRef, Command, infinity).
+-spec dispatch(gen_server:server_ref(), es_contract_command_envelope:t()) -> ok | {error, term()}.
+dispatch(ServerRef, Envelope) ->
+    case es_contract_command_envelope:validate(Envelope) of
+        ok -> gen_server:call(ServerRef, Envelope, infinity);
+        {error, Reason} -> {error, {invalid_command_envelope, Reason}}
+    end.
 
 -doc """
 Initializes the aggregate manager state from the store context and options.
@@ -110,18 +108,12 @@ init({StoreContext, Opts}) ->
         requests = gen_server:reqids_new()
     }}.
 
--spec handle_call(Command, From, State) ->
-    {noreply, State} | {reply, {error, Reason}, State}
-when
-    Command :: es_contract_command:t(),
-    From :: gen_server:from(),
-    State :: state(),
-    Reason :: term().
-handle_call(#{aggregate_type := AggregateType, aggregate_id := AggId} = Command, From, State) ->
-    Target = {AggregateType, AggId},
+-spec handle_call(es_contract_command_envelope:t(), gen_server:from(), state()) ->
+    {noreply, state()} | {reply, {error, term()}, state()}.
+handle_call(#{headers := #{aggregate := Target}} = Envelope, From, State) ->
     case ensure_aggregate(Target, State) of
         {ok, Pid, #state{requests = Requests} = NewState} ->
-            Pending = gen_server:send_request(Pid, Command, {From, Target, Command}, Requests),
+            Pending = gen_server:send_request(Pid, Envelope, {From, Target, Envelope}, Requests),
             {noreply, NewState#state{requests = Pending}};
         {error, Reason} ->
             {reply, {error, Reason}, State}
@@ -129,9 +121,7 @@ handle_call(#{aggregate_type := AggregateType, aggregate_id := AggId} = Command,
 handle_call(_InvalidCommand, _From, State) ->
     {reply, {error, invalid_command}, State}.
 
--spec handle_cast(Command, State) -> {noreply, State} when
-    Command :: es_contract_command:t(),
-    State :: state().
+-spec handle_cast(term(), state()) -> {noreply, state()}.
 handle_cast(_Msg, State) ->
     {noreply, State}.
 
@@ -159,7 +149,7 @@ handle_info(Info, #state{requests = Requests} = State) ->
             {noreply, State}
     end.
 
--spec ensure_aggregate(es_contract_command:target(), state()) ->
+-spec ensure_aggregate(es_contract_aggregate:identity(), state()) ->
     {ok, pid(), state()} | {error, term()}.
 ensure_aggregate(
     {AggregateType, AggId} = Target,
@@ -180,7 +170,7 @@ ensure_aggregate(
             end
     end.
 
--spec evict(es_contract_command:target(), pid(), state()) -> state().
+-spec evict(es_contract_aggregate:identity(), pid(), state()) -> state().
 evict(Target, Pid, #state{pids = Pids} = State) ->
     case Pids of
         #{Target := Pid} -> State#state{pids = maps:remove(Target, Pids)};

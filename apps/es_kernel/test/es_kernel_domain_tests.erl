@@ -19,23 +19,32 @@ replay_without_snapshot() ->
     Id = <<"replay">>,
     Stream = {?TYPE, Id},
     with_aggregate(Id, #{}, fun(Pid) ->
-        #{id := CommandId} =
-            Command = es_contract_command:new(?TYPE, credit_pair, Id, 0, #{}, {1, 1}),
+        Metadata = #{command_id => <<0:128>>, timestamp => <<"caller">>, tags => [audit]},
+        #{headers := #{id := CommandId}} =
+            Command = es_contract_command_envelope:new(
+                Stream,
+                es_contract_command:new(credit_pair, 1, {1, 1}),
+                #{expected_revision => 0, metadata => Metadata}
+            ),
         ?assertEqual(ok, es_kernel_aggregate:execute(Pid, Command)),
         ?assertEqual(ok, es_kernel_aggregate:execute(Pid, Command)),
         ?assertEqual({error, insufficient_balance}, execute(Pid, Id, withdraw, 17)),
         ?assertEqual(ok, execute(Pid, Id, idle, undefined)),
-        ?assertMatch(
-            [
-                #{
-                    sequence := 1,
-                    metadata := #{command_id := CommandId},
-                    type := <<"balance_changed">>,
-                    payload := {credit, 3}
-                },
-                #{sequence := 2, metadata := #{command_id := CommandId}, payload := {credit, 3}}
-            ],
-            events(Stream)
+        [First, Second] = events(Stream),
+        ?assertEqual([1, 2], [maps:get(sequence, E) || E <- [First, Second]]),
+        lists:foreach(
+            fun(Event) ->
+                ?assertMatch(
+                    #{
+                        headers := #{command_id := CommandId},
+                        type := <<"balance_changed">>,
+                        payload := {credit, 3}
+                    },
+                    Event
+                ),
+                ?assertEqual(Metadata, maps:get(metadata, Event))
+            end,
+            [First, Second]
         ),
         ?assertEqual({error, not_found}, es_kernel_store:load_latest(?STORE, Stream))
     end),
@@ -75,8 +84,8 @@ replay_with_snapshot() ->
 
 retry_without_events() ->
     Id = <<"no-event-retry">>,
-    Check = es_contract_command:new(?TYPE, check_balance, Id, 0, #{}, 10),
-    Debit = es_contract_command:new(?TYPE, withdraw, Id, 0, #{}, 12),
+    Check = envelope(Id, check_balance, 10),
+    Debit = envelope(Id, withdraw, 12),
     with_aggregate(Id, #{}, fun(Pid) ->
         ?assertEqual(ok, es_kernel_aggregate:execute(Pid, Check)),
         ?assertEqual({error, insufficient_balance}, es_kernel_aggregate:execute(Pid, Debit)),
@@ -164,8 +173,10 @@ domain() ->
     }.
 
 execute(Pid, Id, Type, Payload) ->
-    Command = es_contract_command:new(?TYPE, Type, Id, 0, #{}, Payload),
-    es_kernel_aggregate:execute(Pid, Command).
+    es_kernel_aggregate:execute(Pid, envelope(Id, Type, Payload)).
+
+envelope(Id, Type, Payload) ->
+    es_contract_command_envelope:new({?TYPE, Id}, es_contract_command:new(Type, 1, Payload)).
 
 events(Stream) ->
     {ok, Events} = es_kernel_store:fold(

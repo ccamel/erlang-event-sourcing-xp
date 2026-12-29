@@ -12,6 +12,10 @@ function main(input) {
 }
 
 function decide(command, state) {
+  if (command.schema_version !== 1) {
+    return {error: "invalid_command"};
+  }
+
   const payload = command.payload;
 
   if (command.type === "open_campaign" && state.status === "new" &&

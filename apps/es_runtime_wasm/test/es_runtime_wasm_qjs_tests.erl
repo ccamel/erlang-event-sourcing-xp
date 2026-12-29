@@ -77,47 +77,48 @@ teardown({StartedApps, Env}) ->
 wasm_decision() ->
     Id = aggregate_id(),
     {ok, Pid} = start_aggregate(?NORMAL_TYPE, Id, #{}),
-    Metadata = #{correlation_id => <<"wasm-request">>, causation_id => <<"wasm-command">>},
-    Tags = [<<"tenant:wasm">>],
-    Command = es_contract_command:with_tags(
-        Tags,
-        es_contract_command:with_metadata(Metadata, command(?NORMAL_TYPE, open, Id))
+    Metadata = #{
+        correlation_id => <<"wasm-request">>,
+        causation_id => <<"wasm-command">>,
+        tags => [<<"tenant:wasm">>]
+    },
+    Envelope = es_contract_command_envelope:new(
+        {?NORMAL_TYPE, Id}, command(open), #{metadata => Metadata, expected_revision => 0}
     ),
-    ?assertEqual(ok, es_kernel_aggregate:execute(Pid, Command)),
+    #{headers := #{id := CommandId}} = Envelope,
+    ?assertEqual(ok, es_kernel_aggregate:execute(Pid, Envelope)),
     [Event] = events(?NORMAL_TYPE, Id),
     ?assertEqual(<<"opened">>, maps:get(type, Event)),
     ?assertEqual(#{<<"type">> => <<"opened">>}, maps:get(payload, Event)),
     ?assertMatch(<<_:128>>, maps:get(id, Event)),
-    ?assertEqual(Tags, maps:get(tags, Event)),
-    ?assertEqual(
-        Metadata#{command_id => maps:get(id, Command)},
-        maps:remove(timestamp, maps:get(metadata, Event))
-    ).
+    ?assertEqual(Metadata, maps:get(metadata, Event)),
+    ?assertMatch(#{command_id := CommandId, recorded_at := _}, maps:get(headers, Event)).
 
 wasm_refusal() ->
     Id = aggregate_id(),
     {ok, Pid} = start_aggregate(?NORMAL_TYPE, Id, #{}),
     ?assertEqual(
-        {error, <<"rejected">>}, es_kernel_aggregate:execute(Pid, command(?NORMAL_TYPE, reject, Id))
+        {error, <<"rejected">>},
+        es_kernel_aggregate:execute(Pid, envelope(?NORMAL_TYPE, Id, reject))
     ),
     ?assertEqual([], events(?NORMAL_TYPE, Id)).
 
 wasm_replay() ->
     Id = aggregate_id(),
     {ok, Pid1} = start_aggregate(?NORMAL_TYPE, Id, #{}),
-    ?assertEqual(ok, es_kernel_aggregate:execute(Pid1, command(?NORMAL_TYPE, open, Id))),
-    ?assertEqual(ok, es_kernel_aggregate:execute(Pid1, command(?NORMAL_TYPE, claim, Id))),
+    ?assertEqual(ok, es_kernel_aggregate:execute(Pid1, envelope(?NORMAL_TYPE, Id, open))),
+    ?assertEqual(ok, es_kernel_aggregate:execute(Pid1, envelope(?NORMAL_TYPE, Id, claim))),
     ok = gen_server:stop(Pid1),
     {ok, Pid2} = start_aggregate(?NORMAL_TYPE, Id, #{}),
     ?assertEqual(
         {error, <<"already_claimed">>},
-        es_kernel_aggregate:execute(Pid2, command(?NORMAL_TYPE, claim, Id))
+        es_kernel_aggregate:execute(Pid2, envelope(?NORMAL_TYPE, Id, claim))
     ).
 
 wasm_snapshot_rehydration() ->
     Id = aggregate_id(),
     {ok, Pid1} = start_aggregate(?NORMAL_TYPE, Id, #{snapshot_interval => 1}),
-    ?assertEqual(ok, es_kernel_aggregate:execute(Pid1, command(?NORMAL_TYPE, open, Id))),
+    ?assertEqual(ok, es_kernel_aggregate:execute(Pid1, envelope(?NORMAL_TYPE, Id, open))),
     {ok, Snapshot} = es_kernel_store:load_latest(
         es_kernel_app:get_store_context(), {?NORMAL_TYPE, Id}
     ),
@@ -125,14 +126,14 @@ wasm_snapshot_rehydration() ->
     ?assertEqual(#{<<"claimed">> => false, <<"status">> => <<"open">>}, maps:get(state, Snapshot)),
     ok = gen_server:stop(Pid1),
     {ok, Pid2} = start_aggregate(?NORMAL_TYPE, Id, #{}),
-    ?assertEqual(ok, es_kernel_aggregate:execute(Pid2, command(?NORMAL_TYPE, claim, Id))).
+    ?assertEqual(ok, es_kernel_aggregate:execute(Pid2, envelope(?NORMAL_TYPE, Id, claim))).
 
 wasm_execution_failure() ->
     Id = aggregate_id(),
     {ok, Pid} = start_aggregate(?NORMAL_TYPE, Id, #{}),
     ?assertMatch(
         {error, {domain_execution_failed, _}},
-        es_kernel_aggregate:execute(Pid, command(?NORMAL_TYPE, crash, Id))
+        es_kernel_aggregate:execute(Pid, envelope(?NORMAL_TYPE, Id, crash))
     ),
     ?assertEqual([], events(?NORMAL_TYPE, Id)).
 
@@ -155,7 +156,7 @@ wasm_timeout_api() ->
     Started = erlang:monotonic_time(millisecond),
     ?assertEqual(
         {error, {domain_execution_failed, timeout}},
-        es_kernel:dispatch(command(?TIMEOUT_TYPE, slow, Id))
+        es_kernel:dispatch(envelope(?TIMEOUT_TYPE, Id, slow))
     ),
     ?assert(erlang:monotonic_time(millisecond) - Started >= 6000).
 
@@ -294,14 +295,13 @@ wasm_domain_invalid_results() ->
             error:Reason -> Reason
         end)
     ),
-    Id = aggregate_id(),
     ?assertEqual(
         {error, {invalid_domain_result, #{}}},
-        es_kernel_domain:handle_command(Domain, command(?NORMAL_TYPE, invalid, Id), #{})
+        es_kernel_domain:handle_command(Domain, command(invalid), #{})
     ),
     ?assertEqual(
         {error, {invalid_domain_events, [#{}]}},
-        es_kernel_domain:handle_command(Domain, command(?NORMAL_TYPE, bad_events, Id), #{})
+        es_kernel_domain:handle_command(Domain, command(bad_events), #{})
     ),
     ?assertMatch(
         {invalid_domain_result, #{}},
@@ -364,8 +364,13 @@ start_aggregate(Type, Id, Opts) ->
         maps:merge(#{timeout => 60000}, Opts)
     ).
 
-command(Type, CommandType, Id) ->
-    es_contract_command:new(Type, CommandType, Id, 0, #{}, #{}).
+envelope(Type, Id, CommandType) ->
+    es_contract_command_envelope:new({Type, Id}, command(CommandType)).
+
+command(open) ->
+    es_contract_command:new(open, 2, #{budget => 100});
+command(Type) ->
+    es_contract_command:new(Type, 1, #{}).
 
 events(Type, Id) ->
     es_kernel_store:retrieve_events(
@@ -436,7 +441,10 @@ fixture_source() ->
         "  if (input.op === 'init') return {state: {status: 'new', claimed: false}};\n"
         "  if (input.op === 'decide') {\n"
         "    switch (input.command.type) {\n"
-        "      case 'open': return input.state.status === 'new' ? {events: [{type: 'opened'}]} : {error: 'invalid'};\n"
+        "      case 'open':\n"
+        "        if (Object.keys(input.command).length !== 3 || input.command.schema_version !== 2 ||\n"
+        "            input.command.payload.budget !== 100) return {error: 'invalid_command'};\n"
+        "        return input.state.status === 'new' ? {events: [{type: 'opened'}]} : {error: 'invalid'};\n"
         "      case 'claim': return input.state.claimed ? {error: 'already_claimed'} : {events: [{type: 'claimed'}]};\n"
         "      case 'reject': return {error: 'rejected'};\n"
         "      case 'crash': throw new Error('boom');\n"

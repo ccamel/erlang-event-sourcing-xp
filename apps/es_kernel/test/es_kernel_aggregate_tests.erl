@@ -8,6 +8,7 @@ suite_test_() ->
             {"aggregate_behaviour", fun aggregate_behaviour/0},
             {"aggregate_passivation", fun aggregate_passivation/0},
             {"aggregate_invalid_command", fun aggregate_invalid_command/0},
+            {"aggregate_revision_preconditions", fun aggregate_revision_preconditions/0},
             {"aggregate_snapshot_creation", fun aggregate_snapshot_creation/0},
             {"aggregate_snapshot_rehydration", fun aggregate_snapshot_rehydration/0},
             {"aggregate_retry_from_snapshot", fun aggregate_retry_from_snapshot/0},
@@ -57,14 +58,7 @@ teardown({EventStore, SnapshotStore}) ->
 end).
 
 cmd(Type, Id, Payload) ->
-    es_contract_command:new(
-        bank_account,
-        Type,
-        Id,
-        0,
-        #{},
-        Payload
-    ).
+    es_contract_command_envelope:new({bank_account, Id}, es_contract_command:new(Type, 1, Payload)).
 
 aggregate_behaviour() ->
     {Id, Pid} = start_test_account(5000),
@@ -108,23 +102,42 @@ aggregate_passivation() ->
 aggregate_invalid_command() ->
     {Id, Pid} = start_test_account(5000),
 
-    ?assertEqual(
-        {error, invalid_command},
-        es_kernel_aggregate:execute(Pid, invalid)
-    ),
-    Deposit = cmd(deposit, Id, #{amount => 1}),
-    ?assertEqual(
-        {error, invalid_command},
-        es_kernel_aggregate:execute(Pid, maps:remove(id, Deposit))
+    #{headers := Headers} = Deposit = cmd(deposit, Id, #{amount => 1}),
+    ?assertMatch(
+        {error, {invalid_command_envelope, _}},
+        es_kernel_aggregate:execute(Pid, Deposit#{headers := maps:remove(id, Headers)})
     ),
     ?assertEqual(
-        {error, invalid_command},
-        es_kernel_aggregate:execute(Pid, Deposit#{id := <<"invalid">>})
+        {error, {aggregate_identity_mismatch, {bank_account, Id}, {bank_account, another}}},
+        es_kernel_aggregate:execute(Pid, cmd(deposit, another, #{amount => 100}))
     ),
     ?assertEqual(
         {error, insufficient_funds},
         es_kernel_aggregate:execute(Pid, cmd(withdraw, Id, #{amount => 100}))
     ).
+
+aggregate_revision_preconditions() ->
+    {Id, Pid} = start_test_account(5000),
+    Deposit = es_contract_command:new(deposit, 1, #{amount => 10}),
+    At = fun(Revision) ->
+        es_contract_command_envelope:new(
+            {bank_account, Id}, Deposit, #{expected_revision => Revision}
+        )
+    end,
+    First = At(0),
+    Next = At(1),
+    try
+        ?assertEqual({error, {precondition_failed, 1, 0}}, es_kernel_aggregate:execute(Pid, Next)),
+        ?assertEqual(ok, es_kernel_aggregate:execute(Pid, First)),
+        ?assertEqual(ok, es_kernel_aggregate:execute(Pid, First)),
+        ?assertEqual({error, {precondition_failed, 0, 1}}, es_kernel_aggregate:execute(Pid, At(0))),
+        ?assertEqual(ok, es_kernel_aggregate:execute(Pid, Next)),
+        ?assertEqual({error, {precondition_failed, 1, 2}}, es_kernel_aggregate:execute(Pid, At(1))),
+        ?assertEqual(ok, es_kernel_aggregate:execute(Pid, cmd(withdraw, Id, #{amount => 20}))),
+        ?assertState(Pid, Id, #{balance := 0}, 3)
+    after
+        gen_server:stop(Pid)
+    end.
 
 start_test_account(Timeout) ->
     AggId = integer_to_binary(erlang:unique_integer([monotonic, positive])),
@@ -234,7 +247,9 @@ aggregate_retry_from_snapshot() ->
     {Id, Pid} = start_test_account_with_snapshots(5000, 1),
     Store = es_kernel_app:get_store_context(),
     Stream = {bank_account, Id},
-    Debit = cmd(withdraw, Id, #{amount => 100}),
+    Debit = es_contract_command_envelope:new(
+        Stream, es_contract_command:new(withdraw, 1, #{amount => 100}), #{expected_revision => 1}
+    ),
     try
         ok = es_kernel_aggregate:execute(Pid, cmd(deposit, Id, #{amount => 100})),
         ok = es_kernel_aggregate:execute(Pid, Debit),
@@ -278,16 +293,14 @@ aggregate_custom_now_fun() ->
         ),
 
     %% Execute a command that will persist an event
-    Command = es_contract_command:with_metadata(
-        #{timestamp => 0}, cmd(deposit, AggId, #{amount => 42})
-    ),
+    Command = (cmd(deposit, AggId, #{amount => 42}))#{metadata := #{timestamp => 0}},
     ?assertEqual(ok, es_kernel_aggregate:execute(Pid, Command)),
 
     %% Retrieve persisted events and assert the timestamp matches the injected Now
     Events = es_kernel_store:retrieve_events(
         StoreContext, StreamId, es_contract_range:new(0, infinity)
     ),
-    [#{metadata := #{timestamp := EventTimestamp}}] = Events,
+    [#{headers := #{recorded_at := EventTimestamp}, metadata := #{timestamp := 0}}] = Events,
     ?assertEqual(Now, EventTimestamp).
 
 aggregate_concurrent_writers() ->
@@ -377,13 +390,24 @@ aggregate_retry_on_stale_writer() ->
         ok = es_kernel_aggregate:execute(A, Debit),
         %% B only saw the first deposit, so it must check the log after rejecting.
         ?assertEqual(ok, es_kernel_aggregate:execute(B, Debit)),
+        ok = es_kernel_aggregate:execute(A, cmd(deposit, Id, #{amount => 5})),
+        %% B's index is at revision 3. Check the unseen tail before rejecting the retry.
+        Next = es_contract_command_envelope:new(
+            {bank_account, Id}, es_contract_command:new(deposit, 1, #{amount => 1}), #{
+                expected_revision => 4
+            }
+        ),
+        ok = es_kernel_aggregate:execute(A, Next),
+        ?assertEqual(ok, es_kernel_aggregate:execute(B, Next)),
         ?assertEqual(ok, es_kernel_aggregate:execute(B, cmd(deposit, Id, #{amount => 1}))),
         ?assertMatch(
             [
                 #{type := deposited, sequence := 1},
                 #{type := deposited, sequence := 2},
                 #{type := withdrawn, sequence := 3},
-                #{type := deposited, sequence := 4}
+                #{type := deposited, sequence := 4},
+                #{type := deposited, sequence := 5},
+                #{type := deposited, sequence := 6}
             ],
             es_kernel_store:retrieve_events(
                 Store, {bank_account, Id}, es_contract_range:new(1, infinity)
@@ -417,22 +441,18 @@ aggregate_event_context() ->
     {Id, Pid} = start_test_account(5000),
     Store = es_kernel_app:get_store_context(),
     Metadata = #{
-        command_id => <<"caller-supplied">>,
+        command_id => <<0:128>>,
+        tags => [<<"tenant:one">>, <<"audit">>],
         correlation_id => <<"request-1">>,
         causation_id => <<"command-1">>,
         user_id => <<"user-1">>
     },
-    Tags = [<<"tenant:one">>, <<"audit">>],
-    Command = es_contract_command:with_tags(
-        Tags,
-        es_contract_command:with_metadata(Metadata, cmd(deposit, Id, #{amount => 42}))
-    ),
-    #{id := CommandId} = Command,
-    NewCommand = es_contract_command:with_tags(
-        Tags,
-        es_contract_command:with_metadata(Metadata, cmd(deposit, Id, #{amount => 42}))
-    ),
-    #{id := NewCommandId} = NewCommand,
+    Data = es_contract_command:new(deposit, 1, #{amount => 42}),
+    Target = {bank_account, Id},
+    Command = es_contract_command_envelope:new(Target, Data, #{metadata => Metadata}),
+    #{headers := #{id := CommandId}} = Command,
+    NewCommand = es_contract_command_envelope:new(Target, Data, #{metadata => Metadata}),
+    #{headers := #{id := NewCommandId}} = NewCommand,
     ?assertMatch(<<_:128>>, CommandId),
     ?assertMatch(<<_:128>>, NewCommandId),
     ?assertNotEqual(CommandId, NewCommandId),
@@ -442,18 +462,18 @@ aggregate_event_context() ->
         [First, Second] = es_kernel_store:retrieve_events(
             Store, {bank_account, Id}, es_contract_range:new(0, infinity)
         ),
-        #{id := FirstId, metadata := StoredMetadata, tags := Tags} = First,
-        #{id := SecondId, metadata := #{command_id := NewCommandId}} = Second,
-        ?assertNot(maps:is_key(command_id, First)),
+        #{id := FirstId, headers := #{command_id := CommandId}} = First,
+        #{id := SecondId, headers := #{command_id := NewCommandId}} = Second,
+        ?assertNot(maps:is_key(tags, First)),
         ?assertMatch(<<_:128>>, FirstId),
         ?assertMatch(<<_:128>>, SecondId),
         ?assertNotEqual(FirstId, SecondId),
-        ?assertEqual(
-            Metadata#{command_id := CommandId}, maps:remove(timestamp, StoredMetadata)
-        ),
+        ?assertEqual(Metadata, maps:get(metadata, First)),
+        ?assertEqual(Metadata, maps:get(metadata, Second)),
         gen_server:stop(Pid),
         {ok, Rehydrated} = es_kernel_aggregate:start_link(bank_account, Id, Store),
         try
+            ?assertEqual(ok, es_kernel_aggregate:execute(Rehydrated, Command)),
             ?assertEqual(
                 ok, es_kernel_aggregate:execute(Rehydrated, cmd(withdraw, Id, #{amount => 84}))
             ),

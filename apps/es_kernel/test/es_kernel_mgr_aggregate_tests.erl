@@ -2,11 +2,15 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
+-behaviour(es_contract_aggregate).
+-export([init/0, handle_command/2, event_type/1, apply_event/2]).
+
 suite_test_() ->
     TestCases =
         [
             {"aggregate_behaviour", fun aggregate_behaviour/0},
             {"aggregate_dispatch_isolation", fun aggregate_dispatch_isolation/0},
+            {"native_command_boundary", fun native_command_boundary/0},
             {"aggregate_passivation", fun aggregate_passivation/0},
             {"aggregate_invalid_command", fun aggregate_invalid_command/0},
             {"aggregate_survives_dead_worker", fun aggregate_survives_dead_worker/0}
@@ -89,14 +93,7 @@ agg_id(AggregateType, Id) ->
     AggPid.
 
 cmd(Type, Id, Payload) ->
-    es_contract_command:new(
-        bank_account,
-        Type,
-        Id,
-        0,
-        #{},
-        Payload
-    ).
+    es_contract_command_envelope:new({bank_account, Id}, es_contract_command:new(Type, 1, Payload)).
 
 -define(assertState(Pid, Id, ExpectedState, ExpectedSeq), begin
     StoreCtx = es_kernel_app:get_store_context(),
@@ -130,6 +127,41 @@ aggregate_behaviour() ->
     ?assertState(agg_id(bank_account, Id), Id, #{balance := 150}, 3),
 
     ?assertEqual(ok, es_kernel_mgr_aggregate:stop(Pid)).
+
+%% Record exactly what a native decision received, without filtering any fields.
+init() -> empty.
+
+handle_command(#{type := capture} = Message, empty) -> {ok, [Message]}.
+
+event_type(_) -> captured.
+
+apply_event(Message, _) -> Message.
+
+native_command_boundary() ->
+    Pid = start_mgr(5000),
+    Type = native_command_capture,
+    ok = es_kernel_registry:register(Type, #{runtime => erlang, module => ?MODULE}),
+    Target = {Type, make_ref()},
+    Data = #{type => capture, schema_version => 7, payload => #{aggregate => business_data}},
+    Headers = #{aggregate => Target, id => <<42:128>>, expected_revision => 0},
+    Metadata = #{tags => [audit], <<"tenant">> => 123},
+    Envelope = #{headers => Headers, data => Data, metadata => Metadata},
+    try
+        ?assertEqual(ok, es_kernel:dispatch(Envelope)),
+        ?assertEqual(ok, es_kernel:dispatch(Envelope)),
+        ?assertEqual(
+            {error, {precondition_failed, 0, 1}},
+            es_kernel:dispatch(Envelope#{headers := Headers#{id := <<43:128>>}})
+        ),
+        [Event] = es_kernel_store:retrieve_events(
+            es_kernel_app:get_store_context(), Target, es_contract_range:new(1, infinity)
+        ),
+        ?assertEqual(Data, maps:get(payload, Event)),
+        ?assertEqual(Metadata, maps:get(metadata, Event)),
+        ?assertMatch(#{headers := #{command_id := <<42:128>>}}, Event)
+    after
+        es_kernel_mgr_aggregate:stop(Pid)
+    end.
 
 aggregate_dispatch_isolation() ->
     Pid = start_mgr(5000),
@@ -187,10 +219,22 @@ aggregate_invalid_command() ->
     Pid = start_mgr(5000),
     Id = <<"123">>,
 
-    ?assertEqual(
-        {error, invalid_command},
-        es_kernel_mgr_aggregate:dispatch(Pid, invalid)
+    #{headers := Headers, data := Data} = Envelope = cmd(deposit, Id, #{amount => 1}),
+    Invalid = [
+        invalid,
+        Envelope#{tags => []},
+        Envelope#{headers := Headers#{expected_revision => undefined}},
+        Envelope#{data := Data#{schema_version := 0}},
+        Envelope#{data := Data#{aggregate => {bank_account, Id}}},
+        Envelope#{metadata := #{1 => invalid}}
+    ],
+    lists:foreach(
+        fun(Bad) ->
+            ?assertMatch({error, {invalid_command_envelope, _}}, es_kernel:dispatch(Bad))
+        end,
+        Invalid
     ),
+    ?assertEqual([], supervisor:which_children(es_kernel_aggregate_sup)),
     ?assertEqual(
         {error, insufficient_funds},
         es_kernel_mgr_aggregate:dispatch(Pid, cmd(withdraw, Id, #{amount => 100}))

@@ -9,8 +9,10 @@ export GDK_BACKEND=x11 DISPLAY=:1
 cat <<'EOF'
 This is Erlang/OTP inside unkernel's Linux guest. Try:
 
-  D = fun(T, A) -> es_kernel:dispatch(es_contract_command:new(
-        bank_account, T, <<"demo">>, 0, #{}, #{amount => A})) end.
+  D = fun(T, A) ->
+      C = es_contract_command:new(T, 1, #{amount => A}),
+      es_kernel:dispatch(es_contract_command_envelope:new({bank_account, <<"demo">>}, C))
+  end.
   D(deposit, 100).
   D(withdraw, 10).
   D(withdraw, 1000).

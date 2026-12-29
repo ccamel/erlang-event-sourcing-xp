@@ -7,21 +7,25 @@
 init(#{initial := Initial}) ->
     #{balance => Initial}.
 
-handle_command(#{step := Step}, #{type := credit, payload := Units}, _) ->
+handle_command(#{step := Step}, #{schema_version := 1, type := credit, payload := Units}, _) ->
     {ok, [{credit, Units * Step}]};
-handle_command(#{step := Step}, #{type := credit_pair, payload := {First, Second}}, _) ->
+handle_command(
+    #{step := Step}, #{schema_version := 1, type := credit_pair, payload := {First, Second}}, _
+) ->
     {ok, [{credit, First * Step}, {credit, Second * Step}]};
-handle_command(_, #{type := withdraw, payload := Amount}, #{balance := Balance}) when
+handle_command(_, #{schema_version := 1, type := withdraw, payload := Amount}, #{balance := Balance}) when
     Amount > Balance
 ->
     {error, insufficient_balance};
-handle_command(_, #{type := withdraw, payload := Amount}, _) ->
+handle_command(_, #{schema_version := 1, type := withdraw, payload := Amount}, _) ->
     {ok, [{debit, Amount}]};
-handle_command(_, #{type := check_balance, payload := Balance}, #{balance := Balance}) ->
+handle_command(_, #{schema_version := 1, type := check_balance, payload := Balance}, #{
+    balance := Balance
+}) ->
     {ok, []};
-handle_command(_, #{type := check_balance}, _) ->
+handle_command(_, #{schema_version := 1, type := check_balance}, _) ->
     {error, balance_mismatch};
-handle_command(_, #{type := idle}, _) ->
+handle_command(_, #{schema_version := 1, type := idle}, _) ->
     {ok, []}.
 
 apply_event(#{initial := _}, {credit, Amount}, #{balance := Balance}) ->

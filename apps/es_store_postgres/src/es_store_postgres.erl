@@ -329,7 +329,10 @@ insert_events(
         epgsql:equery(Connection, ?INSERT_EVENT_SQL, [
             atom_to_binary(AggregateType, utf8),
             type_to_binary(EventType),
-            maps:get(timestamp, Metadata, null),
+            case Event of
+                #{headers := #{recorded_at := RecordedAt}} -> RecordedAt;
+                _ -> maps:get(timestamp, Metadata, null)
+            end,
             encode(StreamId),
             Sequence,
             encode(Event)

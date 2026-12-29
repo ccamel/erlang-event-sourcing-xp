@@ -33,8 +33,8 @@ If a child process crashes, it is not restarted automatically; calling
 -spec start_aggregate(AggregateType, AggId, StoreContext, Opts) ->
     supervisor:startchild_ret()
 when
-    AggregateType :: es_contract_event:aggregate_type(),
-    AggId :: es_contract_command:aggregate_id(),
+    AggregateType :: es_contract_aggregate:type(),
+    AggId :: es_contract_aggregate:id(),
     StoreContext :: es_kernel_store:store_context(),
     Opts ::
         #{

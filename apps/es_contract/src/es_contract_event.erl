@@ -3,12 +3,11 @@
 -export([
     new/6,
     from_storage/1,
-    metadata_from_command/1,
+    from_command/5,
+    command_id/1,
     key/1,
     with_metadata/2,
     put_metadata/3,
-    with_tags/2,
-    add_tag/2,
     map_payload/2
 ]).
 
@@ -21,8 +20,6 @@
     metadata_key/0,
     metadata_value/0,
     metadata/0,
-    tag/0,
-    tags/0,
     payload/0,
     t/0,
     key/0
@@ -64,12 +61,6 @@ Committed events are contiguous and strictly increasing within a stream.
 -type metadata_value() :: term().
 -type metadata() :: #{metadata_key() => metadata_value()}.
 
--doc "Tag for categorizing events.".
--type tag() :: binary().
-
--doc "List of tags associated with an event.".
--type tags() :: [tag()].
-
 -doc """
 Event payload containing the event-specific data.
 
@@ -86,8 +77,8 @@ An event represents a fact that something has happened in the system. It consist
 - `type`: The type of event that occurred
 - `stream_id`: Identifier of the stream this event belongs to
 - `sequence`: One-based position of this event in its stream
-- `metadata`: Context such as `timestamp` and the originating `command_id`, when present
-- `tags`: Labels for categorization or routing
+- `headers`: Originating command ID and recording time for command-produced events
+- `metadata`: Application metadata, including any tags
 - `payload`: The actual event data describing what changed
 """.
 -type t() :: #{
@@ -97,7 +88,10 @@ An event represents a fact that something has happened in the system. It consist
     stream_id := stream_id(),
     sequence := sequence(),
     metadata := metadata(),
-    tags := tags(),
+    headers => #{
+        command_id := es_contract_command_envelope:id(),
+        recorded_at := es_contract_envelope:timestamp()
+    },
     payload := payload()
 }.
 
@@ -125,7 +119,6 @@ new(AggregateType, Type, StreamId, Sequence, Metadata, Payload) ->
         stream_id => StreamId,
         sequence => Sequence,
         metadata => Metadata,
-        tags => [],
         payload => Payload
     }.
 
@@ -136,10 +129,32 @@ from_storage(#{event_id := Id} = Event) ->
 from_storage(Event) when is_map(Event) ->
     Event.
 
--doc "Copy command metadata and set the originating command ID.".
--spec metadata_from_command(es_contract_command:t()) -> metadata().
-metadata_from_command(#{id := Id} = Command) ->
-    (maps:get(metadata, Command, #{}))#{command_id => Id}.
+-doc "Keep provenance separate from the caller's metadata, even for identically named keys.".
+-spec from_command(
+    es_contract_command_envelope:t(),
+    type(),
+    sequence(),
+    es_contract_envelope:timestamp(),
+    payload()
+) -> t().
+from_command(
+    #{headers := #{aggregate := {AggregateType, _} = Stream, id := Id}, metadata := Metadata},
+    Type,
+    Sequence,
+    RecordedAt,
+    Payload
+) ->
+    Event = new(AggregateType, Type, Stream, Sequence, Metadata, Payload),
+    Event#{headers => #{command_id => Id, recorded_at => RecordedAt}}.
+
+-doc "Before command envelopes, the kernel recorded provenance in event metadata.".
+-spec command_id(t()) -> es_contract_command_envelope:id() | undefined.
+command_id(#{headers := #{command_id := Id}}) ->
+    Id;
+command_id(#{metadata := #{command_id := <<_:128>> = Id}}) ->
+    Id;
+command_id(_) ->
+    undefined.
 
 -spec key(t()) -> key().
 key(#{stream_id := S, sequence := Seq}) ->
@@ -152,14 +167,6 @@ with_metadata(Meta, Event) when is_map(Event) ->
 -spec put_metadata(metadata_key(), metadata_value(), t()) -> t().
 put_metadata(Key, Value, #{metadata := Meta} = Event) ->
     Event#{metadata := Meta#{Key => Value}}.
-
--spec with_tags(tags(), t()) -> t().
-with_tags(Tags, Event) when is_map(Event) ->
-    Event#{tags := Tags}.
-
--spec add_tag(tag(), t()) -> t().
-add_tag(Tag, #{tags := Tags} = Event) ->
-    Event#{tags := [Tag | Tags]}.
 
 -spec map_payload(fun((payload()) -> payload()), t()) -> t().
 map_payload(Fun, #{payload := Payload} = Event) ->

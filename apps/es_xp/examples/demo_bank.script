@@ -18,16 +18,9 @@ io:format(" -> ~p~n", [Started]),
 AccountId = <<"123">>,
 
 Dispatch = fun(Type, Amount) ->
-    Command =
-        es_contract_command:new(
-            bank_account,
-            Type,
-            AccountId,
-            0,
-            #{},
-            #{amount => Amount}
-        ),
-    es_kernel:dispatch(Command)
+    Command = es_contract_command:new(Type, 1, #{amount => Amount}),
+    Envelope = es_contract_command_envelope:new({bank_account, AccountId}, Command),
+    es_kernel:dispatch(Envelope)
 end,
 
 io:format("[2] deposit $100~n", []),
