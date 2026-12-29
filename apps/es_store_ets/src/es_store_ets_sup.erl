@@ -8,8 +8,10 @@
 start_link() ->
     supervisor:start_link({local, ?MODULE}, ?MODULE, []).
 
--spec init([]) ->
-    {ok, {{supervisor:strategy(), non_neg_integer(), pos_integer()}, [supervisor:child_spec()]}}.
+-spec init([]) -> {ok, {{one_for_one, 1, 5}, []}}.
 init([]) ->
-    %% No processes to supervise; keep the application running
-    {ok, {{one_for_one, 1, 5}, []}}.
+    %% The root owns the volatile tables. No child restart can replace them.
+    case es_store_ets:open() of
+        ok -> {ok, {{one_for_one, 1, 5}, []}};
+        {error, Reason} -> exit(Reason)
+    end.

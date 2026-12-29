@@ -42,6 +42,7 @@ suite_test_() ->
         {"ets_checkpoint_stop_is_idempotent", fun ets_checkpoint_stop_is_idempotent/0},
         {"ets_checkpoint_start_reports_invalid_table_configuration",
             fun ets_checkpoint_start_reports_invalid_table_configuration/0},
+        {"journal loss stops a live consumer", fun journal_loss/0},
         {"polling_processes_later_events", fun polling_processes_later_events/0},
         {"projection_recovers_from_failed_pg_join", fun projection_recovers_from_failed_pg_join/0},
         {"checkpoint_table_uses_projection_application_env",
@@ -62,6 +63,22 @@ teardown(_) ->
     es_store_ets:stop(),
     es_projection_checkpoint_ets:stop(),
     ok.
+
+journal_loss() ->
+    append_sample_events(),
+    {ok, Pid} = es_projection:start_link(
+        ?STORE, es_projection_collect, #{
+            checkpoint_store => es_projection_checkpoint_ets, poll_interval => 60000
+        }
+    ),
+    {error, unknown_call} = gen_server:call(Pid, barrier),
+    ?assertEqual({ok, 2}, es_projection_checkpoint_ets:load_checkpoint(collect_projection)),
+    Ref = monitor(process, Pid),
+    exit(whereis(es_store_ets_sup), kill),
+    receive
+        {'DOWN', Ref, process, Pid, normal} -> ok
+    end,
+    ?assertError(journal_lost, es_store_ets:start()).
 
 run_once_processes_global_log() ->
     [EventA1, EventB1, EventA2] = append_sample_events(),
@@ -149,7 +166,7 @@ failed_upcast_stops_delivery() ->
     First = renamed(1, <<"Ada">>),
     Bad = renamed(2, <<>>),
     Later = renamed(3, <<"Grace">>),
-    {ok, 3} = es_kernel_store:append(?STORE, ?STREAM_A, 0, [First, Bad, Later]),
+    {ok, 3} = append_batch(0, [First, Bad, Later]),
     Failure = {normalization_failed, ?STREAM_A, 2, 1, {upcast_failed, {renamed, 2}, empty_name}},
     ?assertEqual({error, Failure}, es_projection:run_once(?STORE, es_projection_filtered, #{})),
     ?assertMatch({#{data := #{schema_version := 3}}, 0}, delivery()),
@@ -248,10 +265,14 @@ continuous_filtered_events_are_checkpointed() ->
         es_projection:stop(Pid)
     end.
 
+append_batch(Revision, [#{headers := #{command_id := Id}} | _] = Events) ->
+    Batch = [E#{headers := H#{command_id := Id}} || #{headers := H} = E <- Events],
+    es_kernel_store:append(?STORE, ?STREAM_A, Revision, Batch).
+
 continuous_failure_does_not_advance_checkpoint() ->
     EventOk = es_projection_fixture:event(?STREAM_A, 1, created),
     EventFail = es_projection_fixture:event(?STREAM_A, 2, fail),
-    ?assertEqual({ok, 2}, es_kernel_store:append(?STORE, ?STREAM_A, 0, [EventOk, EventFail])),
+    ?assertEqual({ok, 2}, append_batch(0, [EventOk, EventFail])),
     ?assertEqual({handle_event_failed, 1, boom}, runner_failure(es_projection_failing)),
     ?assertEqual(
         {ok, 0},
@@ -279,7 +300,7 @@ empty_tick_preserves_start_position() ->
         es_projection_fixture:event(?STREAM_A, 1, created),
         es_projection_fixture:event(?STREAM_A, 2, fail)
     ],
-    ?assertEqual({ok, 2}, es_kernel_store:append(?STORE, ?STREAM_A, 0, InitialEvents)),
+    ?assertEqual({ok, 2}, append_batch(0, InitialEvents)),
     ok = es_projection_checkpoint_ets:store_checkpoint(failing_projection, 0),
     {ok, Pid} = es_projection:start_link(
         ?STORE,
@@ -296,7 +317,7 @@ empty_tick_preserves_start_position() ->
             es_projection_fixture:event(?STREAM_A, Sequence, created)
          || Sequence <- lists:seq(3, 11)
         ],
-        ?assertEqual({ok, 11}, es_kernel_store:append(?STORE, ?STREAM_A, 2, LaterEvents)),
+        ?assertEqual({ok, 11}, append_batch(2, LaterEvents)),
         wait_for_checkpoint(failing_projection, 10, 20),
         ?assert(is_process_alive(Pid))
     after

@@ -1,7 +1,7 @@
 {application, es_store_ets, [
     {description, "ETS event and snapshot store"},
     {vsn, "0.1.0"},
-    {registered, []},
+    {registered, [es_store_ets_sup]},
     {applications, [kernel, stdlib, es_contract]},
     {env, []},
     {modules, [es_store_ets, es_store_ets_app, es_store_ets_sup]},

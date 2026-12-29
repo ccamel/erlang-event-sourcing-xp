@@ -7,8 +7,6 @@
 -define(FILE_STORE_CONTEXT, {es_store_file, es_store_file}).
 -define(ETS_EVENT_TABLE, es_kernel_store_tests_ets_events).
 -define(ETS_SNAPSHOT_TABLE, es_kernel_store_tests_ets_snapshots).
--define(ETS_POSITION_COUNTER_TABLE, es_kernel_store_tests_ets_position_counter).
--define(ETS_STREAM_SEQUENCE_TABLE, es_kernel_store_tests_ets_stream_sequences).
 -define(MNESIA_EVENT_TABLE, es_kernel_store_tests_mnesia_events).
 -define(MNESIA_SNAPSHOT_TABLE, es_kernel_store_tests_mnesia_snapshots).
 -define(MNESIA_POSITION_COUNTER_TABLE, es_kernel_store_tests_mnesia_position_counter).
@@ -78,10 +76,6 @@ teardown(RootDir) ->
 set_backend_table_names() ->
     ok = application:set_env(es_store_ets, event_table_name, ?ETS_EVENT_TABLE),
     ok = application:set_env(es_store_ets, snapshot_table_name, ?ETS_SNAPSHOT_TABLE),
-    ok = application:set_env(
-        es_store_ets, position_counter_table_name, ?ETS_POSITION_COUNTER_TABLE
-    ),
-    ok = application:set_env(es_store_ets, stream_sequence_table_name, ?ETS_STREAM_SEQUENCE_TABLE),
     ok = application:set_env(es_store_mnesia, event_table_name, ?MNESIA_EVENT_TABLE),
     ok = application:set_env(es_store_mnesia, snapshot_table_name, ?MNESIA_SNAPSHOT_TABLE),
     ok = application:set_env(
@@ -91,8 +85,6 @@ set_backend_table_names() ->
 clear_backend_table_names() ->
     ok = application:unset_env(es_store_ets, event_table_name),
     ok = application:unset_env(es_store_ets, snapshot_table_name),
-    ok = application:unset_env(es_store_ets, position_counter_table_name),
-    ok = application:unset_env(es_store_ets, stream_sequence_table_name),
     ok = application:unset_env(es_store_mnesia, event_table_name),
     ok = application:unset_env(es_store_mnesia, snapshot_table_name),
     ok = application:unset_env(es_store_mnesia, position_counter_table_name).
@@ -173,7 +165,7 @@ raw_history_and_legacy_rejection(Store) ->
         event_id => <<0:128>>,
         payload => #{}
     },
-    ?assertEqual({error, invalid_event_envelope}, Backend:append(?STREAM_A, 3, [Legacy])),
+    ?assertEqual(invalid(Store, invalid_event_envelope), Backend:append(?STREAM_A, 3, [Legacy])),
     ?assertEqual(
         History,
         es_kernel_store:retrieve_events(Store, ?STREAM_A, es_contract_range:new(0, infinity))
@@ -294,7 +286,9 @@ fetch_streams_event(Store) ->
             event(?STREAM_A, user_deleted, 3, Timestamp, {})
         ],
 
-    ?assertEqual({ok, 3}, es_kernel_store:append(Store, ?STREAM_A, 0, Events)),
+    [#{headers := #{command_id := Id}} | _] = Events,
+    Batch = [E#{headers := H#{command_id := Id}} || #{headers := H} = E <- Events],
+    ?assertEqual({ok, 3}, es_kernel_store:append(Store, ?STREAM_A, 0, Batch)),
     ?assertMatch(
         [],
         es_kernel_store:retrieve_events(
@@ -314,9 +308,7 @@ fetch_streams_event(Store) ->
         )
     ),
 
-    Event1 = lists:nth(1, Events),
-    Event2 = lists:nth(2, Events),
-    Event3 = lists:nth(3, Events),
+    [Event1, Event2, Event3] = Batch,
     ?assertMatch(
         [Event1],
         es_kernel_store:retrieve_events(
@@ -342,7 +334,7 @@ fetch_streams_event(Store) ->
         )
     ),
     ?assertMatch(
-        Events,
+        Batch,
         es_kernel_store:retrieve_events(
             Store, ?STREAM_A, es_contract_range:new(0, infinity)
         )
@@ -380,9 +372,22 @@ wrong_stream_id(Store) ->
     ),
     ?assertEqual(ok, stop_store(Store)).
 
+invalid(?ETS_STORE_CONTEXT, Reason) -> {error, {invalid_batch, Reason}};
+invalid(_, Reason) -> {error, Reason}.
+
+conflict(?ETS_STORE_CONTEXT, Expected, Actual) ->
+    {error, {wrong_expected_revision, Expected, Actual}};
+conflict(_, Expected, Actual) ->
+    {error, {wrong_expected_sequence, Expected, Actual}}.
+
 backend_rejects_invalid_direct_append({EventStore, _} = Store) ->
     ?assertEqual(ok, start_store(Store)),
-    ?assertEqual({error, invalid_expected_sequence}, EventStore:append(?STREAM_A, -1, [])),
+    Expected =
+        case Store of
+            ?ETS_STORE_CONTEXT -> invalid(Store, invalid_stream_or_revision);
+            _ -> {error, invalid_expected_sequence}
+        end,
+    ?assertEqual(Expected, EventStore:append(?STREAM_A, -1, [])),
     ?assertEqual(ok, stop_store(Store)).
 
 append_conflicts_and_duplicate_batch_atomicity(Store) ->
@@ -399,8 +404,8 @@ append_conflicts_and_duplicate_batch_atomicity(Store) ->
 
     ?assertEqual({ok, 1}, es_kernel_store:append(Store, ?STREAM_A, 0, [Event])),
     ?assertEqual(
-        {error, {wrong_expected_sequence, 0, 1}},
-        es_kernel_store:append(Store, ?STREAM_A, 0, [Event])
+        conflict(Store, 0, 1),
+        es_kernel_store:append(Store, ?STREAM_A, 0, [event(?STREAM_A, retry, 1, Timestamp, #{})])
     ),
     ?assertEqual(
         [Event],
@@ -436,13 +441,7 @@ two_writer_conflict_and_batch_atomicity(Store) ->
     Results = append_concurrently(Store, Stream, EventA, EventB),
     ?assertEqual(2, length(Results)),
     ?assertEqual(1, length([ok || {ok, 1} <- Results])),
-    ?assertEqual(
-        1,
-        length([
-            conflict
-         || {error, {wrong_expected_sequence, 0, 1}} <- Results
-        ])
-    ),
+    ?assert(lists:member(conflict(Store, 0, 1), Results)),
     StreamEvents = es_kernel_store:retrieve_events(
         Store, Stream, es_contract_range:new(0, infinity)
     ),
@@ -478,7 +477,7 @@ two_writer_conflict_and_batch_atomicity(Store) ->
     ?assertEqual([Winner, Event2], all_events(Store)),
     ?assertEqual({ok, 2}, es_kernel_store:append(Store, Stream, 2, [])),
     ?assertEqual(
-        {error, {wrong_expected_sequence, 1, 2}},
+        conflict(Store, 1, 2),
         es_kernel_store:append(Store, Stream, 1, [])
     ),
     ?assertEqual(ok, stop_store(Store)).

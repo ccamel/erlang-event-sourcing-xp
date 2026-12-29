@@ -114,6 +114,7 @@ init({Type, Id, Store, Opts}) ->
         {ok, Domain} ?= es_kernel_registry:domain(Type),
         {ok, Schema} = es_kernel_registry:event_schema(Type),
         {ok, Initial} ?= initial_state(Domain),
+        ok = es_kernel_store:monitor_journal(Store),
         Timeout = maps:get(timeout, Opts, ?INACTIVITY_TIMEOUT),
         State = replay(#state{
             aggregate_type = Type,
@@ -194,7 +195,7 @@ returns `ok` or `{error, Reason}` to the caller.
     {reply, ok | {error, term()}, state()} | {stop, normal, {error, term()}, state()}.
 handle_call(Envelope, _From, State) ->
     case dispatch_command(Envelope, State) of
-        {stop, Failure} -> {stop, normal, {error, {runtime_failure, Failure}}, State};
+        {stop, Reason} -> {stop, normal, {error, Reason}, State};
         {Result, NewState} -> {reply, Result, NewState}
     end.
 
@@ -219,6 +220,8 @@ handle_cast(Envelope, State) ->
 terminate(_Reason, _State) ->
     ok.
 
+handle_info({journal_down, _, process, _, _}, State) ->
+    {stop, normal, State};
 handle_info(
     passivate, #state{aggregate_type = Type, aggregate_id = Id, sequence = Sequence} = State
 ) ->
@@ -251,7 +254,7 @@ install_passivation(Timeout, TimerRef) ->
     erlang:send_after(Timeout, self(), passivate).
 
 -type command_result() ::
-    {ok | {error, term()}, state()} | {stop, es_contract_domain:failure()}.
+    {ok | {error, term()}, state()} | {stop, {runtime_failure | outcome_unknown, term()}}.
 
 -spec dispatch_command(es_contract_command_envelope:t(), state()) -> command_result().
 dispatch_command(Envelope, State) ->
@@ -308,11 +311,17 @@ decide(
                     },
                     maybe_save_snapshot(NewState),
                     {ok, NewState};
-                {error, {wrong_expected_sequence, _, _}} = Conflict ->
+                {error, {outcome_unknown, _} = Uncertain} ->
+                    {stop, Uncertain};
+                {error, command_already_committed} ->
+                    {ok, replay(State)};
+                {error, {Tag, Expected, Actual}} when
+                    Tag =:= wrong_expected_sequence; Tag =:= wrong_expected_revision
+                ->
                     Refreshed = replay(State),
                     case is_map_key(CommandId, Refreshed#state.command_ids) of
                         true -> {ok, Refreshed};
-                        false -> {Conflict, Refreshed}
+                        false -> {{error, {wrong_expected_sequence, Expected, Actual}}, Refreshed}
                     end;
                 {error, _} = Error ->
                     {Error, State}
@@ -321,7 +330,7 @@ decide(
             check_rejected_command(CommandId, {error, Reason}, State);
         {error, Failure} ->
             %% A runtime may have lost isolation. Never reuse its prior state.
-            {stop, Failure}
+            {stop, {runtime_failure, Failure}}
     end.
 
 -spec check_rejected_command(es_contract_command_envelope:id(), {error, term()}, state()) ->

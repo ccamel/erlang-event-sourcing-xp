@@ -2,6 +2,8 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
+-export([fold/4, append/3]).
+
 suite_test_() ->
     TestCases =
         [
@@ -13,6 +15,8 @@ suite_test_() ->
             {"aggregate_snapshot_rehydration", fun aggregate_snapshot_rehydration/0},
             {"aggregate_retry_after_rehydration", fun aggregate_retry_after_rehydration/0},
             {"aggregate_custom_now_fun", fun aggregate_custom_now_fun/0},
+            {"lost append acknowledgement retires the worker", fun lost_ack/0},
+            {"volatile journal loss retires the worker", fun journal_loss/0},
             {"aggregate_concurrent_writers", fun aggregate_concurrent_writers/0},
             {"aggregate_retry_on_stale_writer", fun aggregate_retry_on_stale_writer/0},
             {"aggregate_async_conflict_refreshes", fun aggregate_async_conflict_refreshes/0},
@@ -305,6 +309,45 @@ aggregate_custom_now_fun() ->
     ),
     [#{headers := #{recorded_at := EventTimestamp}, metadata := #{timestamp := 0}}] = Events,
     ?assertEqual(Now, EventTimestamp).
+
+%% Lose the reply after a real commit, not the commit itself.
+fold(Stream, Fun, Acc, Range) ->
+    es_store_ets:fold(Stream, Fun, Acc, Range).
+
+append(Stream, Revision, Batch) ->
+    {ok, _} = es_store_ets:append(Stream, Revision, Batch),
+    {error, {outcome_unknown, lost_ack}}.
+
+lost_ack() ->
+    Id = make_ref(),
+    Command = cmd(deposit, Id, #{amount => 17}),
+    {ok, Writer} = es_kernel_aggregate:start_link(bank_account, Id, {?MODULE, undefined}),
+    Monitor = monitor(process, Writer),
+    ?assertEqual(
+        {error, {outcome_unknown, lost_ack}}, es_kernel_aggregate:execute(Writer, Command)
+    ),
+    receive
+        {'DOWN', Monitor, process, Writer, normal} -> ok
+    end,
+    {ok, Reader} = es_kernel_aggregate:start_link(
+        bank_account, Id, es_kernel_app:get_store_context()
+    ),
+    try
+        ?assertEqual(ok, es_kernel_aggregate:execute(Reader, Command)),
+        ?assertState(Reader, Id, #{balance := 17}, 1)
+    after
+        gen_server:stop(Reader)
+    end.
+
+journal_loss() ->
+    {Id, Pid} = start_test_account(5000),
+    ok = es_kernel_aggregate:execute(Pid, cmd(deposit, Id, #{amount => 1})),
+    Monitor = monitor(process, Pid),
+    exit(whereis(es_store_ets_sup), kill),
+    receive
+        {'DOWN', Monitor, process, Pid, normal} -> ok
+    end,
+    ?assertMatch({error, {storage_failure, _}}, es_store_ets:head({bank_account, Id})).
 
 aggregate_concurrent_writers() ->
     {Id, A} = start_test_account(5000),

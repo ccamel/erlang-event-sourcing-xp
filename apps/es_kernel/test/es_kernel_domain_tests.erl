@@ -176,7 +176,10 @@ history_test() ->
             end
         end,
         Broken = es_contract_event_envelope:new(
-            Cmd, 4, 123, es_contract_event:new(credited, 1, invalid)
+            es_contract_command_envelope:new(Stream, es_contract_command:new(import, 1, [])),
+            4,
+            123,
+            es_contract_event:new(credited, 1, invalid)
         ),
         {ok, 4} = es_kernel_store:append(?STORE, Stream, 3, [Broken]),
         Failure = {upcast_failed, {credited, 2}, bad_amount},
@@ -253,9 +256,7 @@ with_aggregate(Id, Options, Fun) ->
 with_store(Fun) ->
     Settings = [
         {event_table_name, es_kernel_runtime_test_events},
-        {snapshot_table_name, es_kernel_runtime_test_snapshots},
-        {position_counter_table_name, es_kernel_runtime_test_positions},
-        {stream_sequence_table_name, es_kernel_runtime_test_sequences}
+        {snapshot_table_name, es_kernel_runtime_test_snapshots}
     ],
     Previous = [{Key, application:get_env(es_store_ets, Key)} || {Key, _} <- Settings],
     lists:foreach(

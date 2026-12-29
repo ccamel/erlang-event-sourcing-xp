@@ -167,6 +167,7 @@ when
     Options :: options(),
     Reason :: term().
 init({StoreContext, ProjectionModule, Options}) ->
+    ok = es_kernel_store:monitor_journal(StoreContext),
     case init_runtime(StoreContext, ProjectionModule, Options) of
         {ok, State} ->
             State1 = subscribe_to_appends(State),
@@ -185,6 +186,8 @@ handle_cast(_Request, State) ->
     {noreply, State}.
 
 -spec handle_info(term(), state()) -> {noreply, state()} | {stop, term(), state()}.
+handle_info({journal_down, _, process, _, _}, State) ->
+    {stop, normal, State};
 handle_info(tick, State) ->
     catch_up_and_continue(State, true);
 handle_info(events_appended, State) ->

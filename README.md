@@ -139,7 +139,7 @@ Each journal record has exactly three parts:
 
 Use `es_contract_event_envelope:new(CommandEnvelope, Sequence, RecordedAt, Event)`
 for direct writes. Raw reads keep the original event, including its version.
-`{StreamId, Sequence}` remains the storage key.
+`{StreamId, Sequence}` uniquely identifies the stored event.
 
 **Journal format break:** stop the host and back up its data before switching.
 Use a fresh journal and separate snapshots and checkpoints, or convert offline
@@ -195,9 +195,10 @@ volume containing the previous schema. Roll back code and matching data together
 
 Use `es_kernel_store:append(StoreContext, StreamId, ExpectedSequence, Events)`
 for explicit writes. Every backend atomically compares the current stream sequence
-with `ExpectedSequence`, including for empty batches. On mismatch it returns
-`{error, {wrong_expected_sequence, Expected, Actual}}` without publishing any part
-of the batch. Successful appends return `{ok, Expected + length(Events)}`.
+with `ExpectedSequence`, including for empty batches. On mismatch ETS returns
+`{error, {wrong_expected_revision, Expected, Actual}}`; the other stores use
+`wrong_expected_sequence`. Neither publishes any part of the batch.
+Successful appends return `{ok, Expected + length(Events)}`.
 Malformed/noncontiguous batches are rejected; there is no unconditional append.
 
 Aggregates always append against their last applied sequence, independently
@@ -376,6 +377,32 @@ position before an earlier concurrent batch becomes visible. ETS uses a local
 append lock; Mnesia locks the position counter inside its transaction; PostgreSQL
 uses a transaction-scoped advisory lock across connections and VMs. These locks
 prioritize correctness over write throughput.
+
+#### ETS journal lifetime and direct reads
+
+Start `es_store_ets` as an OTP application or call `es_store_ets:start/0`.
+The application owns the volatile tables, not the process that starts it.
+Use a fresh journal: the old event table and separate counters are incompatible.
+Native Erlang terms retain exact key identity, including `1` versus `1.0`.
+
+`es_store_ets:append/3` requires a single command ID per nonempty batch.
+It rejects malformed batches with `{error, {invalid_batch, Reason}}` before
+checking `command_already_committed`, which takes precedence over a stale
+revision. The writer publishes both ordered views and command membership
+in one atomic ETS insert. No queued process can publish after writer death.
+`head(Stream)` serializes with appends and returns `{ok, Revision}` from
+published rows. `global_head()` returns `{ok, empty}` or `{ok, Position}`.
+`command_committed(Stream, Id)` returns `{ok, Boolean}` without reserving an ID.
+`read_stream(Stream, {From, To}, Limit)` returns `{ok, Events}` and
+`read_all({From, To}, Limit)` returns `{ok, [{Position, Event}]}`. Use a positive
+integer limit and an exclusive upper bound (`infinity` for an open-ended page).
+
+Losing the owner ends the journal and retires its aggregate and projection
+workers. A missing journal is a storage failure, not an empty history.
+Before calling `es_store_ets:stop/0` to acknowledge the loss and starting a
+fresh journal, stop the host and discard all external snapshots, read models
+and projection checkpoints, including file-backed ones. Never reuse them
+across journal lifetimes or VM restarts.
 
 The file backend uses one canonical UTF-8 term journal (`event_log.dat`) for both
 stream and global replay. Each append syncs a complete replacement and atomically

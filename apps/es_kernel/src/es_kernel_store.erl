@@ -14,6 +14,7 @@ Both may be the same module if it implements both event and snapshot storage.
 -define(PROJECTION_PG_SCOPE, es_projection_pg).
 
 -export([
+    monitor_journal/1,
     append/4,
     fold/5,
     fold_all/3,
@@ -30,9 +31,23 @@ Both may be the same module if it implements both event and snapshot storage.
 -type store_context() :: {store_backend(), store_backend() | undefined}.
 
 -doc """
+Tie a materialization to the lifetime of a volatile journal. A persistent
+journal has no process lifetime: losing a connection does not invalidate it.
+""".
+-spec monitor_journal(store_context()) -> ok.
+monitor_journal({Module, _}) ->
+    case persistent_term:get({es_contract_event_store, Module}, undefined) of
+        #{owner := Owner} ->
+            _ = erlang:monitor(process, Owner, [{tag, journal_down}]),
+            ok;
+        undefined ->
+            ok
+    end.
+
+-doc """
 Atomically append a contiguous batch at the expected stream sequence.
 `0` means an empty stream; the first event has sequence `1`.
-Conflicts return `{error, {wrong_expected_sequence, Expected, Actual}}`.
+Backend conflicts and committed-command errors are returned unchanged.
 """.
 -spec append(StoreContext, StreamId, ExpectedSequence, Events) ->
     {ok, NewSequence} | {error, Reason}

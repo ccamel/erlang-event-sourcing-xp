@@ -1,6 +1,6 @@
 -module(es_contract_event_store).
 
--export([validate_append/3]).
+-export([validate_append/3, validate_batch/3]).
 -export_type([position/0]).
 
 -doc """
@@ -144,6 +144,41 @@ when
     AccIn :: term(),
     AccOut :: term(),
     Reason :: term().
+
+-doc """
+Validate stream coordinates and command provenance before consulting the journal.
+An empty append has no command key. No schema catalogue is needed.
+""".
+-spec validate_batch(term(), term(), term()) ->
+    {ok, es_contract_command_envelope:id() | undefined} | {error, {invalid_batch, term()}}.
+validate_batch({Type, _} = Stream, Revision, Events) when
+    is_atom(Type), is_integer(Revision), Revision >= 0
+->
+    validate_batch(Events, Stream, Revision + 1, undefined);
+validate_batch(_, _, _) ->
+    {error, {invalid_batch, invalid_stream_or_revision}}.
+
+validate_batch([], _, _, Id) ->
+    {ok, Id};
+validate_batch([Event | Rest], Stream, Next, Id) ->
+    case es_contract_event_envelope:validate(Event) of
+        ok ->
+            #{headers := #{stream_id := S, sequence := Seq, command_id := C}} = Event,
+            case {S, Seq, C} of
+                {Stream, Next, _} when Id =:= undefined; Id =:= C ->
+                    validate_batch(Rest, Stream, Next + 1, C);
+                {Stream, Next, _} ->
+                    {error, {invalid_batch, mixed_command_ids}};
+                {Stream, _, _} ->
+                    {error, {invalid_batch, invalid_sequence}};
+                _ ->
+                    {error, {invalid_batch, wrong_stream}}
+            end;
+        {error, Reason} ->
+            {error, {invalid_batch, Reason}}
+    end;
+validate_batch(_, _, _, _) ->
+    {error, {invalid_batch, invalid_events}}.
 
 -doc "Validate a batch before the backend's atomic expected-sequence check.".
 -spec validate_append(
