@@ -113,47 +113,37 @@ init({Type, Id, Store, Opts}) ->
     maybe
         {ok, Domain} ?= es_kernel_registry:domain(Type),
         {ok, Schema} = es_kernel_registry:event_schema(Type),
-        {ok, Initial, Sequence} ?= load_state(Domain, Store, {Type, Id}),
+        {ok, Initial} ?= initial_state(Domain),
         Timeout = maps:get(timeout, Opts, ?INACTIVITY_TIMEOUT),
-        State = replay(
-            #state{
-                aggregate_type = Type,
-                domain = Domain,
-                schema = Schema,
-                store = Store,
-                aggregate_id = Id,
-                state = Initial,
-                sequence = Sequence,
-                timeout = Timeout,
-                now_fun = maps:get(now_fun, Opts, fun() -> erlang:system_time(millisecond) end),
-                snapshot_interval = maps:get(snapshot_interval, Opts, 0)
-            },
-            1
-        ),
+        State = replay(#state{
+            aggregate_type = Type,
+            domain = Domain,
+            schema = Schema,
+            store = Store,
+            aggregate_id = Id,
+            state = Initial,
+            timeout = Timeout,
+            now_fun = maps:get(now_fun, Opts, fun() -> erlang:system_time(millisecond) end),
+            snapshot_interval = maps:get(snapshot_interval, Opts, 0)
+        }),
         logger:info("Rehydrated aggregate ~p at sequence ~p", [{Type, Id}, State#state.sequence]),
         {ok, State#state{timer_ref = install_passivation(Timeout, undefined)}}
     else
         {error, Reason} -> {stop, Reason}
     end.
 
--doc "Load the starting domain state and its sequence before replay.".
--spec load_state(
-    es_contract_domain:descriptor(), es_kernel_store:store_context(), es_contract_stream:id()
-) ->
-    {ok, aggregate_state(), es_contract_aggregate:revision()}
-    | {error, {runtime_failure, es_contract_domain:failure()}}.
-load_state(Domain, StoreContext, StreamId) ->
-    case es_kernel_store:load_latest(StoreContext, StreamId) of
-        {ok, #{state := SnapshotState, sequence := SnapshotSeq}} ->
-            {ok, SnapshotState, SnapshotSeq};
-        {error, not_found} ->
-            case es_kernel_domain:init(Domain) of
-                {ok, Initial} -> {ok, Initial, ?SEQUENCE_ZERO};
-                {error, Failure} -> {error, {runtime_failure, Failure}}
-            end
+%% Rehydration replays the whole stream. Reading a snapshot needs a trustworthy
+%% revision bound, which the event store does not provide.
+-spec initial_state(es_contract_domain:descriptor()) ->
+    {ok, aggregate_state()} | {error, {runtime_failure, es_contract_domain:failure()}}.
+initial_state(Domain) ->
+    case es_kernel_domain:init(Domain) of
+        {ok, Initial} -> {ok, Initial};
+        {error, Failure} -> {error, {runtime_failure, Failure}}
     end.
 
--spec replay(state(), pos_integer()) -> state().
+%% Apply the events committed after the current sequence.
+-spec replay(state()) -> state().
 replay(
     #state{
         domain = Domain,
@@ -164,19 +154,12 @@ replay(
         state = DomainState,
         sequence = Sequence,
         command_ids = CommandIds
-    } = State,
-    From
+    } = State
 ) ->
-    Fold = fun(#{headers := #{command_id := CommandId}, data := Event}, Seq, {Acc, LastSeq, Seen}) ->
-        Ids = Seen#{CommandId => true},
-        case Seq > Sequence of
-            true ->
-                case es_kernel_event_schema:normalize(Schema, Event) of
-                    {ok, Current} -> {evolve(Domain, Current, Acc), Seq, Ids};
-                    {error, Cause} -> error({normalization_failed, {Type, Id}, Seq, Cause})
-                end;
-            false ->
-                {Acc, LastSeq, Ids}
+    Fold = fun(#{headers := #{command_id := CommandId}, data := Event}, Seq, {Acc, _, Seen}) ->
+        case es_kernel_event_schema:normalize(Schema, Event) of
+            {ok, Current} -> {evolve(Domain, Current, Acc), Seq, Seen#{CommandId => true}};
+            {error, Cause} -> error({normalization_failed, {Type, Id}, Seq, Cause})
         end
     end,
     case
@@ -185,7 +168,7 @@ replay(
             {Type, Id},
             Fold,
             {DomainState, Sequence, CommandIds},
-            es_contract_range:new(From, infinity)
+            es_contract_range:new(Sequence + 1, infinity)
         )
     of
         {ok, {NewState, NewSequence, NewIds}} ->
@@ -305,7 +288,7 @@ process_command(
 decide(
     #{data := Command} = Envelope,
     CommandId,
-    #state{domain = Domain, state = DomainState, sequence = Sequence, command_ids = Seen} = State
+    #state{domain = Domain, state = DomainState, command_ids = Seen} = State
 ) ->
     case es_kernel_domain:handle_command(Domain, Command, DomainState) of
         {ok, {accepted, []}} ->
@@ -326,7 +309,7 @@ decide(
                     maybe_save_snapshot(NewState),
                     {ok, NewState};
                 {error, {wrong_expected_sequence, _, _}} = Conflict ->
-                    Refreshed = replay(State, Sequence + 1),
+                    Refreshed = replay(State),
                     case is_map_key(CommandId, Refreshed#state.command_ids) of
                         true -> {ok, Refreshed};
                         false -> {Conflict, Refreshed}
@@ -356,7 +339,7 @@ check_rejected_command(
     case
         es_kernel_store:fold(Store, {Type, Id}, Find, false, es_contract_range:new(From, infinity))
     of
-        {ok, true} -> {ok, replay(State, From)};
+        {ok, true} -> {ok, replay(State)};
         {ok, false} -> {Rejection, State};
         {error, _} = Error -> {Error, State}
     end.
@@ -392,37 +375,53 @@ validate_emissions(Schema, [Event | Rest]) ->
     end.
 
 -doc """
-Saves a snapshot when a snapshot interval is configured and the current
-sequence is a multiple of that interval.
+Saves a snapshot of the committed state when the sequence reaches a multiple of
+the configured interval, a snapshot store is configured and the domain declares
+a snapshot version. A failure never affects the committed events.
 
 - State is the current aggregate state record.
 """.
 -spec maybe_save_snapshot(State) -> ok when State :: state().
-maybe_save_snapshot(#state{snapshot_interval = 0}) ->
-    ok;
 maybe_save_snapshot(
-    #state{
-        snapshot_interval = Interval,
-        sequence = Sequence,
-        store = StoreContext,
-        aggregate_type = AggregateType,
-        aggregate_id = AggId,
-        state = AggState,
-        now_fun = NowFun
-    }
-) when Sequence rem Interval =:= 0 ->
-    StreamId = {AggregateType, AggId},
-    Timestamp = NowFun(),
-    logger:info("Saving snapshot for ~p at sequence ~p", [StreamId, Sequence]),
-    Snapshot = es_kernel_store:new_snapshot(AggregateType, StreamId, Sequence, Timestamp, AggState),
-    case es_kernel_store:store(StoreContext, Snapshot) of
-        ok ->
-            ok;
-        {warning, Reason} ->
-            logger:warning(
-                "Snapshot save failed for ~p at seq ~p: ~p", [StreamId, Sequence, Reason]
-            ),
-            ok
+    #state{snapshot_interval = Interval, sequence = Sequence, store = Store, domain = Domain} =
+        State
+) when Interval > 0, Sequence rem Interval =:= 0 ->
+    case es_kernel_store:has_snapshot_store(Store) of
+        true -> save_snapshot(es_kernel_domain:snapshot_version(Domain), State);
+        false -> ok
     end;
 maybe_save_snapshot(_) ->
     ok.
+
+-spec save_snapshot(undefined | es_contract_domain:result(es_contract_snapshot:version()), state()) ->
+    ok.
+save_snapshot(undefined, _) ->
+    ok;
+save_snapshot(
+    {ok, Version},
+    #state{
+        sequence = Sequence,
+        store = Store,
+        aggregate_type = Type,
+        aggregate_id = Id,
+        state = DomainState,
+        now_fun = NowFun
+    }
+) ->
+    StreamId = {Type, Id},
+    logger:info("Saving snapshot for ~p at sequence ~p", [StreamId, Sequence]),
+    Snapshot = es_contract_snapshot:new(StreamId, Sequence, Version, NowFun(), DomainState),
+    case es_kernel_store:store_snapshot(Store, Snapshot) of
+        ok ->
+            ok;
+        {error, Reason} ->
+            logger:warning(
+                "Snapshot save failed for ~p at seq ~p: ~p", [StreamId, Sequence, Reason]
+            )
+    end;
+save_snapshot(
+    {error, Failure}, #state{aggregate_type = Type, aggregate_id = Id, sequence = Sequence}
+) ->
+    logger:warning(
+        "No snapshot version for ~p at seq ~p: ~p", [{Type, Id}, Sequence, Failure]
+    ).

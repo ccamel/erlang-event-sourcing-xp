@@ -11,7 +11,7 @@ suite_test_() ->
             {"aggregate_revision_preconditions", fun aggregate_revision_preconditions/0},
             {"aggregate_snapshot_creation", fun aggregate_snapshot_creation/0},
             {"aggregate_snapshot_rehydration", fun aggregate_snapshot_rehydration/0},
-            {"aggregate_retry_from_snapshot", fun aggregate_retry_from_snapshot/0},
+            {"aggregate_retry_after_rehydration", fun aggregate_retry_after_rehydration/0},
             {"aggregate_custom_now_fun", fun aggregate_custom_now_fun/0},
             {"aggregate_concurrent_writers", fun aggregate_concurrent_writers/0},
             {"aggregate_retry_on_stale_writer", fun aggregate_retry_on_stale_writer/0},
@@ -175,13 +175,10 @@ aggregate_snapshot_creation() ->
     %% Snapshot should be saved at sequence 3 (3 % 3 == 0)
     StoreContext = es_kernel_app:get_store_context(),
     StreamId = {bank_account, Id},
-    {ok, Snapshot} = es_kernel_store:load_latest(
-        StoreContext,
-        StreamId
+    ?assertMatch(
+        {ok, #{headers := #{revision := 3, snapshot_version := 1}, data := #{balance := 125}}},
+        es_kernel_store:load_snapshot(StoreContext, StreamId, 100)
     ),
-    #{sequence := SnapshotSeq1, state := SnapshotState1} = Snapshot,
-    ?assertEqual(3, SnapshotSeq1),
-    ?assertEqual(#{balance => 125}, SnapshotState1),
 
     %% Continue with more commands
     ?assertEqual(ok, es_kernel_aggregate:execute(Pid, cmd(deposit, Id, #{amount => 75}))),
@@ -190,13 +187,10 @@ aggregate_snapshot_creation() ->
     ?assertState(Pid, Id, #{balance := 250}, 6),
 
     %% Snapshot should now be at sequence 6 (6 % 3 == 0)
-    {ok, Snapshot2} = es_kernel_store:load_latest(
-        StoreContext,
-        StreamId
-    ),
-    #{sequence := SnapshotSeq2, state := SnapshotState2} = Snapshot2,
-    ?assertEqual(6, SnapshotSeq2),
-    ?assertEqual(#{balance => 250}, SnapshotState2).
+    ?assertMatch(
+        {ok, #{headers := #{revision := 6}, data := #{balance := 250}}},
+        es_kernel_store:load_snapshot(StoreContext, StreamId, 100)
+    ).
 
 aggregate_snapshot_rehydration() ->
     AggId = integer_to_binary(erlang:unique_integer([monotonic, positive])),
@@ -218,9 +212,9 @@ aggregate_snapshot_rehydration() ->
     ?assertState(Pid1, AggId, #{balance := 300}, 2),
 
     %% Snapshot should exist at sequence 2
-    {ok, _Snapshot} = es_kernel_store:load_latest(
-        StoreContext,
-        StreamId
+    ?assertMatch(
+        {ok, #{headers := #{revision := 2}}},
+        es_kernel_store:load_snapshot(StoreContext, StreamId, 2)
     ),
 
     %% Add more events after snapshot
@@ -228,10 +222,13 @@ aggregate_snapshot_rehydration() ->
     ?assertEqual(ok, es_kernel_aggregate:execute(Pid1, cmd(deposit, AggId, #{amount => 150}))),
     ?assertState(Pid1, AggId, #{balance := 400}, 4),
 
-    %% Stop the aggregate
+    %% Stop the aggregate, then leave a snapshot that disagrees with the history
     gen_server:stop(Pid1),
+    ok = es_kernel_store:store_snapshot(
+        StoreContext, es_contract_snapshot:new(StreamId, 4, 1, 0, #{balance => 0})
+    ),
 
-    %% Start a new aggregate with the same ID - should load from snapshot + replay events
+    %% Without a trustworthy revision bound, rehydration replays the whole history
     {ok, Pid2} =
         es_kernel_aggregate:start_link(
             bank_account,
@@ -240,10 +237,9 @@ aggregate_snapshot_rehydration() ->
             #{timeout => 5000}
         ),
 
-    %% Should have rehydrated to sequence 4 by loading snapshot at 2 and replaying events 3,4
     ?assertState(Pid2, AggId, #{balance := 400}, 4).
 
-aggregate_retry_from_snapshot() ->
+aggregate_retry_after_rehydration() ->
     {Id, Pid} = start_test_account_with_snapshots(5000, 1),
     Store = es_kernel_app:get_store_context(),
     Stream = {bank_account, Id},
@@ -255,7 +251,10 @@ aggregate_retry_from_snapshot() ->
         ok = es_kernel_aggregate:execute(Pid, Debit),
         ?assertEqual(ok, es_kernel_aggregate:execute(Pid, Debit)),
         ok = es_kernel_aggregate:execute(Pid, cmd(deposit, Id, #{amount => 1})),
-        ?assertMatch({ok, #{sequence := 3}}, es_kernel_store:load_latest(Store, Stream))
+        ?assertMatch(
+            {ok, #{headers := #{revision := 3}}},
+            es_kernel_store:load_snapshot(Store, Stream, 3)
+        )
     after
         gen_server:stop(Pid)
     end,

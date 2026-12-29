@@ -17,7 +17,7 @@ Legacy `ordered_set` journals cannot distinguish numeric stream IDs such as
     fold_all/3,
     append/3,
     store/1,
-    load_latest/1
+    load_latest/2
 ]).
 
 -export_type([
@@ -29,7 +29,7 @@ Legacy `ordered_set` journals cannot distinguish numeric stream IDs such as
 -type timestamp() :: non_neg_integer().
 -type event() :: es_contract_event_envelope:t().
 -type snapshot() :: es_contract_snapshot:t().
--type snapshot_data() :: es_contract_snapshot:state().
+-type snapshot_data() :: es_contract_aggregate:state().
 
 -record(event_record, {
     key :: es_contract_event_envelope:key(),
@@ -41,8 +41,7 @@ Legacy `ordered_set` journals cannot distinguish numeric stream IDs such as
 
 -record(snapshot_record, {
     stream_id :: stream_id(),
-    sequence :: es_contract_snapshot:sequence(),
-    timestamp :: non_neg_integer(),
+    revision :: es_contract_aggregate:revision(),
     snapshot :: snapshot()
 }).
 
@@ -85,27 +84,7 @@ start() ->
                     erlang:error(Reason)
             end
     end,
-    try mnesia:table_info(SnapshotTable, all) of
-        _ ->
-            ok
-    catch
-        exit:{aborted, {no_exists, SnapshotTable, all}} ->
-            case
-                mnesia:create_table(
-                    SnapshotTable,
-                    [
-                        {attributes, record_info(fields, snapshot_record)},
-                        {record_name, snapshot_record},
-                        {type, set}
-                    ]
-                )
-            of
-                {atomic, ok} ->
-                    ok;
-                {aborted, SnapshotReason} ->
-                    erlang:error(SnapshotReason)
-            end
-    end,
+    ensure_snapshot_table(SnapshotTable),
     %% Create position counter table if it doesn't exist
     try mnesia:table_info(PositionCounterTable, all) of
         _ ->
@@ -256,38 +235,43 @@ fold(StreamId, FoldFun, InitialAcc, Range) when is_function(FoldFun, 3) ->
     ],
     fold_selected([{Pattern, Guards, ['$_']}], #event_record.sequence, FoldFun, InitialAcc).
 
--spec store(Snapshot) -> ok | {warning, Reason} when
-    Snapshot :: snapshot(),
-    Reason :: term().
-store(
-    #{stream_id := StreamId, sequence := Sequence, metadata := #{timestamp := Timestamp}} = Snapshot
-) ->
-    try
-        Record = #snapshot_record{
-            stream_id = StreamId,
-            sequence = Sequence,
-            timestamp = Timestamp,
-            snapshot = Snapshot
-        },
-        ok = mnesia:dirty_write(snapshot_table_name(), Record),
-        ok
-    catch
-        Class:Reason ->
-            {warning, {Class, Reason}}
+-spec store(snapshot()) -> ok | {error, es_contract_snapshot_store:store_error()}.
+store(Snapshot) ->
+    case es_contract_snapshot:validate(Snapshot) of
+        ok ->
+            case mnesia:transaction(fun() -> replace_snapshot(Snapshot) end) of
+                {atomic, ok} ->
+                    ok;
+                {aborted, Reason} ->
+                    {error, {storage_failure, Reason}}
+            end;
+        {error, Reason} ->
+            {error, {invalid_snapshot, Reason}}
     end.
 
--spec load_latest(StreamId) -> {ok, Snapshot} | {error, not_found} when
-    StreamId :: stream_id(),
-    Snapshot :: snapshot().
-load_latest(StreamId) ->
+replace_snapshot(#{headers := #{stream_id := StreamId, revision := Revision}} = Snapshot) ->
+    Table = snapshot_table_name(),
+    case mnesia:read(Table, StreamId, write) of
+        [#snapshot_record{revision = Latest}] when Latest > Revision ->
+            ok;
+        _ ->
+            Record = #snapshot_record{
+                stream_id = StreamId, revision = Revision, snapshot = Snapshot
+            },
+            mnesia:write(Table, Record, write)
+    end.
+
+-spec load_latest(stream_id(), es_contract_aggregate:revision()) ->
+    {ok, snapshot()} | not_found | {error, es_contract_snapshot_store:read_error()}.
+load_latest(StreamId, MaxRevision) when is_integer(MaxRevision), MaxRevision >= 0 ->
     Fun = fun() -> mnesia:read(snapshot_table_name(), StreamId, read) end,
     case mnesia:transaction(Fun) of
         {atomic, [#snapshot_record{snapshot = Snapshot}]} ->
-            {ok, Snapshot};
+            es_contract_snapshot_store:select(StreamId, MaxRevision, Snapshot);
         {atomic, []} ->
-            {error, not_found};
+            not_found;
         {aborted, Reason} ->
-            erlang:error(Reason)
+            {error, {storage_failure, Reason}}
     end.
 
 -spec fold_all(Fun, Acc0, Range) -> {ok, Acc1} | {error, Reason} when
@@ -336,6 +320,37 @@ validate_record(#event_record{
     es_contract_event_envelope:validate(Event);
 validate_record(_) ->
     {error, invalid_event_record}.
+
+%% Snapshots are disposable, so a snapshot table with another layout is recreated.
+%% A table holding any other record is never dropped.
+ensure_snapshot_table(Table) ->
+    Fields = record_info(fields, snapshot_record),
+    try mnesia:table_info(Table, record_name) of
+        snapshot_record ->
+            case mnesia:table_info(Table, attributes) of
+                Fields ->
+                    ok;
+                _ ->
+                    {atomic, ok} = mnesia:delete_table(Table),
+                    create_snapshot_table(Table)
+            end;
+        _ ->
+            error({incompatible_snapshot_table, Table})
+    catch
+        exit:{aborted, {no_exists, Table, record_name}} ->
+            create_snapshot_table(Table)
+    end.
+
+create_snapshot_table(Table) ->
+    Options = [
+        {attributes, record_info(fields, snapshot_record)},
+        {record_name, snapshot_record},
+        {type, set}
+    ],
+    case mnesia:create_table(Table, Options) of
+        {atomic, ok} -> ok;
+        {aborted, Reason} -> erlang:error(Reason)
+    end.
 
 -spec event_table_name() -> atom().
 event_table_name() ->

@@ -4,11 +4,11 @@ Kernel API for event and snapshot storage.
 
 This module provides:
 - The `store_context()` type identifying the backend modules
-- Snapshot construction
 - Storage operations delegated to the backends
 
 A `store_context()` tuple `{EventStore, SnapshotStore}` identifies the backend modules.
 Both may be the same module if it implements both event and snapshot storage.
+`SnapshotStore` is `undefined` when snapshots are not configured.
 """.
 
 -define(PROJECTION_PG_SCOPE, es_projection_pg).
@@ -19,15 +19,15 @@ Both may be the same module if it implements both event and snapshot storage.
     fold_all/3,
     fold_all/4,
     retrieve_events/3,
-    store/2,
-    load_latest/2,
-    new_snapshot/5
+    has_snapshot_store/1,
+    store_snapshot/2,
+    load_snapshot/3
 ]).
 
 -export_type([store_context/0]).
 
 -type store_backend() :: module().
--type store_context() :: {store_backend(), store_backend()}.
+-type store_context() :: {store_backend(), store_backend() | undefined}.
 
 -doc """
 Atomically append a contiguous batch at the expected stream sequence.
@@ -160,53 +160,33 @@ retrieve_events(StoreContext, StreamId, Range) ->
         {error, Reason} -> erlang:error(Reason)
     end.
 
--doc """
-Create a snapshot map.
-
-- AggregateType is the aggregate type identifier.
-- StreamId is the unique identifier for the stream.
-- Sequence is the sequence number of the last event included in the snapshot.
-- Timestamp is the timestamp when the snapshot was created.
-- State is the aggregate state to snapshot.
-
-The timestamp is stored inside the snapshot metadata under the `timestamp` key.
-""".
--spec new_snapshot(AggregateType, StreamId, Sequence, Timestamp, State) -> Snapshot when
-    AggregateType :: es_contract_aggregate:type(),
-    StreamId :: es_contract_stream:id(),
-    Sequence :: es_contract_aggregate:revision(),
-    Timestamp :: non_neg_integer(),
-    State :: es_contract_snapshot:state(),
-    Snapshot :: es_contract_snapshot:t().
-new_snapshot(AggregateType, StreamId, Sequence, Timestamp, State) ->
-    Metadata = #{timestamp => Timestamp},
-    es_contract_snapshot:new(AggregateType, StreamId, Sequence, Metadata, State).
+-doc "Whether a snapshot backend is configured.".
+-spec has_snapshot_store(store_context()) -> boolean().
+has_snapshot_store({_, SnapshotModule}) ->
+    SnapshotModule =/= undefined.
 
 -doc """
-Store a snapshot using the snapshot backend in `StoreContext`.
+Store a snapshot with the snapshot backend of `StoreContext`.
 
-`Snapshot` contains `aggregate_type`, `stream_id`, `sequence`, `metadata`, and
-`state`. Its timestamp is stored in `metadata.timestamp`.
-
-Returns `ok` on success, or `{warning, Reason}` if persistence fails. Snapshot
-failures should not crash aggregates; events remain the source of truth.
+A failure only means the snapshot was not persisted: events remain the source
+of truth.
 """.
--spec store(StoreContext, Snapshot) -> ok | {warning, Reason} when
-    StoreContext :: store_context(),
-    Snapshot :: es_contract_snapshot:t(),
-    Reason :: term().
-store({_, SnapshotModule}, Snapshot) ->
+-spec store_snapshot(store_context(), es_contract_snapshot:t()) ->
+    ok
+    | {error, snapshot_store_not_configured | es_contract_snapshot_store:store_error()}.
+store_snapshot({_, undefined}, _) ->
+    {error, snapshot_store_not_configured};
+store_snapshot({_, SnapshotModule}, Snapshot) ->
     SnapshotModule:store(Snapshot).
 
--doc """
-Loads the latest snapshot for a stream using the specified store module.
-
-Returns `{ok, Snapshot}` if found, `{error, not_found}` otherwise. The aggregate
-restores domain state from the snapshot and only applies subsequent events.
-""".
--spec load_latest(StoreContext, StreamId) -> {ok, Snapshot} | {error, not_found} when
-    StoreContext :: store_context(),
-    StreamId :: es_contract_stream:id(),
-    Snapshot :: es_contract_snapshot:t().
-load_latest({_, SnapshotModule}, StreamId) ->
-    SnapshotModule:load_latest(StreamId).
+-doc "Load the latest retained snapshot of a stream at or below `MaxRevision`.".
+-spec load_snapshot(
+    store_context(), es_contract_stream:id(), es_contract_aggregate:revision()
+) ->
+    {ok, es_contract_snapshot:t()}
+    | not_found
+    | {error, snapshot_store_not_configured | es_contract_snapshot_store:read_error()}.
+load_snapshot({_, undefined}, _, _) ->
+    {error, snapshot_store_not_configured};
+load_snapshot({_, SnapshotModule}, StreamId, MaxRevision) ->
+    SnapshotModule:load_latest(StreamId, MaxRevision).

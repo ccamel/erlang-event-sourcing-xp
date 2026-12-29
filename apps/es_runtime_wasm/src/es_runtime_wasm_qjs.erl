@@ -10,11 +10,14 @@ network, deterministic random input, bounded memory, and a killable process.
 use `type`, `schema_version` and `payload`. Type names are strings; emitted
 types stay binaries. Values use UTF-8 binaries for strings and object keys,
 lists, booleans, `null`, JavaScript safe integers and nonintegral floats.
+
+The optional descriptor key `snapshot_version` declares the version of the
+domain state. A domain without it is never snapshotted.
 """.
 
 -behaviour(es_contract_domain).
 
--export([init/1, handle_command/3, apply_event/3, invoke/2]).
+-export([init/1, handle_command/3, apply_event/3, snapshot_version/1, invoke/2]).
 
 -define(DEFAULT_TIMEOUT, 5000).
 -define(DEFAULT_LIMITS, #{fuel => infinity, max_memory_pages => 4096}).
@@ -55,6 +58,13 @@ apply_event(Domain, Event, State) ->
         <<"event">> => message(Event),
         <<"state">> => State
     }).
+
+-spec snapshot_version(es_contract_domain:descriptor()) ->
+    es_contract_domain:result(es_contract_snapshot:version()).
+snapshot_version(#{snapshot_version := Version}) ->
+    {ok, Version};
+snapshot_version(_) ->
+    {error, {execution_failed, snapshot_version_not_declared}}.
 
 message(#{type := Type, schema_version := Version, payload := Payload} = Message) when
     map_size(Message) =:= 3

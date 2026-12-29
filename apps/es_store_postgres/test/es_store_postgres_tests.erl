@@ -10,6 +10,56 @@ postgres_store_test_() ->
             []
     end.
 
+postgres_snapshot_store_test_() ->
+    case os:getenv("ES_POSTGRES_TEST") of
+        "true" ->
+            Backend = #{
+                module => es_store_postgres,
+                corrupt => fun corrupt_snapshot/1,
+                reopen => fun() ->
+                    ok = application:stop(es_store_postgres),
+                    ok = es_store_postgres:start()
+                end
+            },
+            Cases = [
+                {"revisions beyond BIGINT are rejected", fun snapshot_revision_range/0},
+                {"a stopped store reports failures", fun stopped_snapshot_store/0}
+            ],
+            {setup, fun setup/0, fun teardown/1,
+                es_snapshot_store_cases:test_cases(Backend) ++ Cases};
+        _ ->
+            []
+    end.
+
+corrupt_snapshot(StreamId) ->
+    {ok, Connection} = epgsql:connect(test_connection_options()),
+    try
+        {ok, 1} = epgsql:equery(
+            Connection,
+            "UPDATE es_snapshots SET snapshot = $2 WHERE stream_id = $1",
+            [term_to_binary(StreamId, [compressed, deterministic]), <<"not an external term">>]
+        )
+    after
+        ok = epgsql:close(Connection)
+    end.
+
+snapshot_revision_range() ->
+    Stream = {postgres_store_test, out_of_range},
+    ?assertEqual(
+        {error, {invalid_snapshot, revision_out_of_range}},
+        es_store_postgres:store(es_contract_snapshot:new(Stream, 1 bsl 63, 1, 0, state))
+    ).
+
+stopped_snapshot_store() ->
+    ok = application:stop(es_store_postgres),
+    Stream = {postgres_store_test, stopped},
+    ?assertMatch(
+        {error, {storage_failure, _}},
+        es_store_postgres:store(es_contract_snapshot:new(Stream, 1, 1, 0, state))
+    ),
+    ?assertMatch({error, {storage_failure, _}}, es_store_postgres:load_latest(Stream, 1)),
+    ok = es_store_postgres:start().
+
 setup() ->
     configure_store(),
     {ok, _Started} = application:ensure_all_started(es_store_postgres),
@@ -42,12 +92,6 @@ store_contract(StreamId) ->
     ConcurrentStreamId = {postgres_store_test, {concurrent, element(2, StreamId)}},
     ConcurrentEventA = event(ConcurrentStreamId, 1, concurrent_a),
     ConcurrentEventB = event(ConcurrentStreamId, 1, concurrent_b),
-    Snapshot1 = es_contract_snapshot:new(
-        postgres_store_test, StreamId, 1, #{timestamp => 1}, #{value => 1}
-    ),
-    Snapshot2 = es_contract_snapshot:new(
-        postgres_store_test, StreamId, 2, #{timestamp => 2}, #{value => 2}
-    ),
     [
         ?_assertEqual(ok, es_store_postgres:start()),
         ?_assertEqual({ok, 0}, es_store_postgres:append(StreamId, 0, [])),
@@ -107,11 +151,6 @@ store_contract(StreamId) ->
         ),
         ?_assertEqual({ok, 3}, es_store_postgres:append(StreamId, 2, [Event3])),
         ?_assertEqual({ok, [created, updated, <<"archived">>]}, event_types(StreamId)),
-        ?_assertEqual({error, not_found}, es_store_postgres:load_latest({missing, StreamId})),
-        ?_assertEqual(ok, es_store_postgres:store(Snapshot1)),
-        ?_assertEqual(ok, es_store_postgres:store(Snapshot2)),
-        ?_assertEqual(ok, es_store_postgres:store(Snapshot1)),
-        ?_assertEqual({ok, Snapshot2}, es_store_postgres:load_latest(StreamId)),
         ?_test(concurrent_append_is_atomic(ConcurrentStreamId, ConcurrentEventA, ConcurrentEventB)),
         ?_test(raw_history_survives_reopen({postgres_store_test, {history, element(2, StreamId)}})),
         ?_test(corrupt_rows_are_not_rewritten(StreamId))

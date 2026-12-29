@@ -175,11 +175,13 @@ wasm_snapshot_rehydration() ->
     Id = aggregate_id(),
     {ok, Pid1} = start_aggregate(?NORMAL_TYPE, Id, #{snapshot_interval => 1}),
     ?assertEqual(ok, es_kernel_aggregate:execute(Pid1, envelope(?NORMAL_TYPE, Id, open))),
-    {ok, Snapshot} = es_kernel_store:load_latest(
-        es_kernel_app:get_store_context(), {?NORMAL_TYPE, Id}
+    ?assertMatch(
+        {ok, #{
+            headers := #{revision := 1, snapshot_version := 1},
+            data := #{<<"claimed">> := false, <<"status">> := <<"open">>}
+        }},
+        es_kernel_store:load_snapshot(es_kernel_app:get_store_context(), {?NORMAL_TYPE, Id}, 1)
     ),
-    ?assertEqual(1, maps:get(sequence, Snapshot)),
-    ?assertEqual(#{<<"claimed">> => false, <<"status">> => <<"open">>}, maps:get(state, Snapshot)),
     ok = gen_server:stop(Pid1),
     {ok, Pid2} = start_aggregate(?NORMAL_TYPE, Id, #{}),
     ?assertEqual(ok, es_kernel_aggregate:execute(Pid2, envelope(?NORMAL_TYPE, Id, claim))).
@@ -418,6 +420,7 @@ domain(QjsModule, SourcePath, Timeout) ->
         runtime => es_runtime_wasm_qjs,
         module => QjsModule,
         source => SourcePath,
+        snapshot_version => 1,
         timeout => Timeout,
         limits => #{fuel => infinity, max_memory_pages => 4096}
     }.

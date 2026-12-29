@@ -31,10 +31,7 @@ suite_test_() ->
                 fun append_conflicts_and_duplicate_batch_atomicity/1},
             {"two_writer_conflict_and_batch_atomicity",
                 fun two_writer_conflict_and_batch_atomicity/1},
-            {"snapshot_not_found", fun snapshot_not_found/1},
-            {"save_and_retrieve_snapshot", fun save_and_retrieve_snapshot/1},
-            {"overwrite_snapshot", fun overwrite_snapshot/1},
-            {"snapshot_save_error", fun snapshot_save_error/1}
+            {"snapshot_facade", fun snapshot_facade/1}
         ],
     TestCases =
         [
@@ -43,6 +40,7 @@ suite_test_() ->
         ],
     CompositeTests = [
         {"composite_store_supports_mixed_backends", fun composite_store_supports_mixed_backends/0},
+        {"store_without_snapshot_backend", fun store_without_snapshot_backend/0},
         {"file_journal_validation", fun file_journal_validation/0},
         {"file_rejects_legacy_log", fun file_rejects_legacy_log/0},
         {"file_store_application_lifecycle", fun file_store_application_lifecycle/0},
@@ -485,68 +483,14 @@ two_writer_conflict_and_batch_atomicity(Store) ->
     ),
     ?assertEqual(ok, stop_store(Store)).
 
-snapshot_not_found(Store) ->
+snapshot_facade(Store) ->
     ?assertMatch(ok, start_store(Store)),
-    ?assertMatch(
-        {error, not_found},
-        es_kernel_store:load_latest(Store, ?STREAM_A)
-    ),
-    ?assertEqual(ok, stop_store(Store)).
-
-save_and_retrieve_snapshot(Store) ->
-    ?assertMatch(ok, start_store(Store)),
-    Timestamp = erlang:system_time(),
-    State = #{balance => 100, name => "John"},
-    Sequence = 5,
-    Domain = user,
-
-    Snapshot = es_kernel_store:new_snapshot(Domain, ?STREAM_A, Sequence, Timestamp, State),
-    ?assertMatch(ok, es_kernel_store:store(Store, Snapshot)),
-
-    {ok, RetrievedSnapshot} = es_kernel_store:load_latest(Store, ?STREAM_A),
-    #{
-        stream_id := RetrStreamId,
-        aggregate_type := RetrAggType,
-        sequence := RetrSeq,
-        metadata := #{timestamp := RetrTs},
-        state := RetrState
-    } = RetrievedSnapshot,
-    ?assertEqual(?STREAM_A, RetrStreamId),
-    ?assertEqual(Domain, RetrAggType),
-    ?assertEqual(Sequence, RetrSeq),
-    ?assertEqual(Timestamp, RetrTs),
-    ?assertEqual(State, RetrState),
-
-    ?assertEqual(ok, stop_store(Store)).
-
-overwrite_snapshot(Store) ->
-    ?assertMatch(ok, start_store(Store)),
-    Timestamp1 = erlang:system_time(),
-    State1 = #{balance => 100},
-    Sequence1 = 5,
-    Domain = user,
-
-    Snapshot1 = es_kernel_store:new_snapshot(
-        Domain, ?STREAM_A, Sequence1, Timestamp1, State1
-    ),
-    ?assertMatch(ok, es_kernel_store:store(Store, Snapshot1)),
-
-    %% Save a new snapshot for the same stream
-    Timestamp2 = erlang:system_time(),
-    State2 = #{balance => 200},
-    Sequence2 = 10,
-
-    Snapshot2 = es_kernel_store:new_snapshot(
-        Domain, ?STREAM_A, Sequence2, Timestamp2, State2
-    ),
-    ?assertMatch(ok, es_kernel_store:store(Store, Snapshot2)),
-
-    %% Should retrieve the latest snapshot
-    {ok, RetrievedSnapshot} = es_kernel_store:load_latest(Store, ?STREAM_A),
-    #{sequence := RetrSeq2, state := RetrState2} = RetrievedSnapshot,
-    ?assertEqual(Sequence2, RetrSeq2),
-    ?assertEqual(State2, RetrState2),
-
+    ?assert(es_kernel_store:has_snapshot_store(Store)),
+    ?assertEqual(not_found, es_kernel_store:load_snapshot(Store, ?STREAM_A, 5)),
+    Snapshot = es_contract_snapshot:new(?STREAM_A, 5, 1, 0, #{balance => 100, name => "John"}),
+    ?assertEqual(ok, es_kernel_store:store_snapshot(Store, Snapshot)),
+    ?assertEqual({ok, Snapshot}, es_kernel_store:load_snapshot(Store, ?STREAM_A, 5)),
+    ?assertEqual(not_found, es_kernel_store:load_snapshot(Store, ?STREAM_A, 4)),
     ?assertEqual(ok, stop_store(Store)).
 
 composite_store_supports_mixed_backends() ->
@@ -570,63 +514,27 @@ composite_store_supports_mixed_backends() ->
         )
     ),
 
-    Snapshot = es_kernel_store:new_snapshot(user, ?STREAM_A, 1, Timestamp, #{
-        balance => 100
-    }),
-    ?assertMatch(ok, es_kernel_store:store(Store, Snapshot)),
-    {ok, RetrievedSnapshot} = es_kernel_store:load_latest(Store, ?STREAM_A),
-    #{sequence := CompositeSeq, state := CompositeState} = RetrievedSnapshot,
-    ?assertEqual(1, CompositeSeq),
-    ?assertEqual(#{balance => 100}, CompositeState),
+    Snapshot = es_contract_snapshot:new(?STREAM_A, 1, 1, 0, #{balance => 100}),
+    ?assertEqual(ok, es_kernel_store:store_snapshot(Store, Snapshot)),
+    ?assertEqual({ok, Snapshot}, es_kernel_store:load_snapshot(Store, ?STREAM_A, 1)),
+    ?assertEqual(not_found, es_store_ets:load_latest(?STREAM_A, 1)),
 
     ?assertEqual(ok, stop_store(Store)).
 
-snapshot_save_error(?ETS_STORE_CONTEXT = Store) ->
-    ?assertMatch(ok, start_store(Store)),
-    ?assertEqual(ok, stop_store(Store)),
-
-    %% Attempting to save a snapshot to a stopped ETS store should return a warning
-    Timestamp = erlang:system_time(),
-    State = #{balance => 100},
-    Sequence = 5,
-    Domain = user,
-
-    Snapshot = es_kernel_store:new_snapshot(Domain, ?STREAM_A, Sequence, Timestamp, State),
-    Result = es_kernel_store:store(Store, Snapshot),
-
-    %% Should return a warning tuple, not throw an exception
-    ?assertMatch({warning, _}, Result);
-snapshot_save_error(?MNESIA_STORE_CONTEXT = Store) ->
-    %% For Mnesia, the store persists even after stop() is called.
-    %% Test that the error handling works correctly by verifying successful save
-    %% The error path is tested implicitly through the try/catch in the implementation
-    ?assertMatch(ok, start_store(Store)),
-
-    Timestamp = erlang:system_time(),
-    State = #{balance => 100},
-    Sequence = 5,
-    Domain = user,
-
-    Snapshot = es_kernel_store:new_snapshot(Domain, ?STREAM_A, Sequence, Timestamp, State),
-
-    %% Normal save should still return ok
-    ?assertMatch(ok, es_kernel_store:store(Store, Snapshot)),
-
-    ?assertEqual(ok, stop_store(Store));
-snapshot_save_error(?FILE_STORE_CONTEXT = Store) ->
-    %% For the file store, stop/0 is intentionally a no-op. Verify the
-    %% snapshot write path remains successful for this backend.
-    ?assertMatch(ok, start_store(Store)),
-
-    Timestamp = erlang:system_time(),
-    State = #{balance => 100},
-    Sequence = 5,
-    Domain = user,
-
-    Snapshot = es_kernel_store:new_snapshot(Domain, ?STREAM_A, Sequence, Timestamp, State),
-    ?assertMatch(ok, es_kernel_store:store(Store, Snapshot)),
-
-    ?assertEqual(ok, stop_store(Store)).
+store_without_snapshot_backend() ->
+    Store = {es_store_ets, undefined},
+    ok = es_store_ets:start(),
+    ?assertNot(es_kernel_store:has_snapshot_store(Store)),
+    Snapshot = es_contract_snapshot:new(?STREAM_A, 1, 1, 0, state),
+    ?assertEqual(
+        {error, snapshot_store_not_configured},
+        es_kernel_store:store_snapshot(Store, Snapshot)
+    ),
+    ?assertEqual(
+        {error, snapshot_store_not_configured},
+        es_kernel_store:load_snapshot(Store, ?STREAM_A, 1)
+    ),
+    ok = es_store_ets:stop().
 
 append_concurrently(Store, Stream, EventA, EventB) ->
     Parent = self(),

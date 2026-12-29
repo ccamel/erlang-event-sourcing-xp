@@ -2,7 +2,7 @@
     {description, "File-backed event and snapshot store (pedagogical)"},
     {vsn, "0.1.0"},
     {registered, []},
-    {applications, [kernel, stdlib, es_contract]},
+    {applications, [kernel, stdlib, crypto, es_contract]},
     {env, []},
     {modules, [es_store_file, es_store_file_app, es_store_file_sup]},
     {mod, {es_store_file_app, []}},

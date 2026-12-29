@@ -6,7 +6,6 @@
     {applications, [kernel, stdlib, es_contract]},
     {env, [
         {event_store, es_store_ets},
-        {snapshot_store, es_store_ets},
         {snapshot_interval, 0}
     ]},
     {modules, [

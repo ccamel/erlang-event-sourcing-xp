@@ -1,56 +1,54 @@
 -module(es_contract_snapshot_store).
 -moduledoc """
-Behaviour for **snapshot store backends**.
+Behaviour for snapshot store backends. Snapshots are optional: events remain
+the source of truth, and a backend needs neither history nor deletion.
 
-A snapshot store backend handles persistence of aggregate snapshots — condensed
-representations of the state after applying a set of events. It defines the
-functional capabilities for snapshot operations, independent of lifecycle concerns.
+`store/1` compares the incoming revision with the retained one and publishes
+atomically: a first or higher revision becomes latest, an equal revision
+replaces the whole envelope, and a lower revision is ignored with `ok`.
 
-Callbacks:
-- `store/1` — persist a snapshot of the aggregate state
-- `load_latest/1` — fetch the most recent snapshot for a given stream
+`load_latest/2` returns the retained snapshot of the stream with the greatest
+revision at or below the mandatory finite bound, or `not_found`.
 
-Design principles:
-- Snapshots are **optional optimizations**; events remain the source of truth.
-- Backends should prefer returning `{warning, Reason}` instead of crashing when persistence fails.
-- Each stream typically holds only its latest snapshot, though implementations
-  may store historical versions if needed.
-
-Common implementations include key–value stores, databases, or object storage
-systems (e.g., S3).
-
-Note: Backend implementations may provide `start/0` and `stop/0` functions for
-lifecycle management, but these are not part of this behaviour contract.
+A `storage_failure` on write means persistence was not confirmed. It never
+affects the committed history.
 """.
 
--doc """
-Store a snapshot for a stream.
+-export([select/3]).
+-export_type([store_error/0, read_error/0]).
 
-Persist the aggregate state after applying all events through the snapshot's
-sequence. Snapshots are optional optimizations; events remain the source of truth.
+-type store_error() ::
+    {invalid_snapshot, term()}
+    | {storage_failure, term()}.
 
-`Snapshot` is a map containing `aggregate_type`, `stream_id`, `sequence`,
-`metadata`, and `state`. The timestamp is stored in `metadata.timestamp`.
+-type read_error() ::
+    {storage_failure, term()}
+    | {corrupted_snapshot, term()}.
 
-Returns `ok` on success, or `{warning, Reason}` if persistence fails. Snapshot
-failures should not crash aggregates.
-""".
--callback store(Snapshot) -> ok | {warning, Reason} when
-    Snapshot :: es_contract_snapshot:t(),
-    Reason :: term().
+-callback store(es_contract_snapshot:t()) ->
+    ok | {error, store_error()}.
 
--doc """
-Load the latest snapshot for a stream.
+-callback load_latest(
+    StreamId :: es_contract_stream:id(),
+    MaxRevision :: es_contract_aggregate:revision()
+) -> {ok, es_contract_snapshot:t()} | not_found | {error, read_error()}.
 
-This callback retrieves the most recent snapshot for the given stream, if one exists.
-The snapshot lets the aggregate skip applying events up to the saved sequence
-while rebuilding its command ID index from the event log.
-
-- StreamId is the unique identifier for the stream.
-
-Returns `{ok, Snapshot}` if a snapshot exists, or `{error, not_found}` if no snapshot
-has been saved for this stream.
-""".
--callback load_latest(StreamId) -> {ok, Snapshot} | {error, not_found} when
-    StreamId :: es_contract_snapshot:stream_id(),
-    Snapshot :: es_contract_snapshot:t().
+-doc "Check what a backend decoded for a stream and apply the revision bound.".
+-spec select(es_contract_stream:id(), es_contract_aggregate:revision(), term()) ->
+    {ok, es_contract_snapshot:t()} | not_found | {error, {corrupted_snapshot, term()}}.
+select(StreamId, MaxRevision, Snapshot) ->
+    case es_contract_snapshot:validate(Snapshot) of
+        ok ->
+            case Snapshot of
+                #{headers := #{stream_id := StreamId, revision := Revision}} when
+                    Revision =< MaxRevision
+                ->
+                    {ok, Snapshot};
+                #{headers := #{stream_id := StreamId}} ->
+                    not_found;
+                _ ->
+                    {error, {corrupted_snapshot, stream_mismatch}}
+            end;
+        {error, Reason} ->
+            {error, {corrupted_snapshot, Reason}}
+    end.

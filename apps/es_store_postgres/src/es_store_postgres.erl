@@ -17,7 +17,7 @@ envelope, never a source of defaults or schema upgrades.
 -behaviour(es_contract_snapshot_store).
 -behaviour(gen_server).
 
--export([start/0, stop/0, start_link/0, append/3, fold/4, fold_all/3, store/1, load_latest/1]).
+-export([start/0, stop/0, start_link/0, append/3, fold/4, fold_all/3, store/1, load_latest/2]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
 -type stream_id() :: es_contract_stream:id().
@@ -28,6 +28,7 @@ envelope, never a source of defaults or schema upgrades.
 -type state() :: #{connection := pid() | undefined}.
 
 -define(APP, es_store_postgres).
+-define(MAX_BIGINT, 16#7FFFFFFFFFFFFFFF).
 -define(SERVER, ?MODULE).
 -define(INSERT_EVENT_SQL,
     "INSERT INTO es_events (aggregate_type, event_type, recorded_at, stream_id, sequence, event) "
@@ -98,19 +99,39 @@ fold(StreamId, FoldFun, Acc0, Range) when is_function(FoldFun, 3) ->
 fold_all(FoldFun, Acc0, Range) when is_function(FoldFun, 3) ->
     gen_server:call(?SERVER, {fold_all, FoldFun, Acc0, Range}, infinity).
 
--spec store(snapshot()) -> ok | {warning, term()}.
+-spec store(snapshot()) -> ok | {error, es_contract_snapshot_store:store_error()}.
 store(Snapshot) ->
-    gen_server:call(?SERVER, {store, Snapshot}, infinity).
+    case es_contract_snapshot:validate(Snapshot) of
+        ok ->
+            case Snapshot of
+                #{headers := #{revision := Revision}} when Revision > ?MAX_BIGINT ->
+                    {error, {invalid_snapshot, revision_out_of_range}};
+                _ ->
+                    snapshot_call({store, Snapshot})
+            end;
+        {error, Reason} ->
+            {error, {invalid_snapshot, Reason}}
+    end.
 
--spec load_latest(stream_id()) -> {ok, snapshot()} | {error, not_found}.
-load_latest(StreamId) ->
-    gen_server:call(?SERVER, {load_latest, StreamId}, infinity).
+-spec load_latest(stream_id(), revision()) ->
+    {ok, snapshot()} | not_found | {error, es_contract_snapshot_store:read_error()}.
+load_latest(StreamId, MaxRevision) when is_integer(MaxRevision), MaxRevision >= 0 ->
+    snapshot_call({load_latest, StreamId, MaxRevision}).
+
+%% An unavailable store is a reported failure: snapshots are optional.
+snapshot_call(Request) ->
+    try
+        gen_server:call(?SERVER, Request, infinity)
+    catch
+        exit:Reason -> {error, {storage_failure, Reason}}
+    end.
 
 -spec init([]) -> {ok, #{connection := undefined}}.
 init([]) ->
     %% Load the structural atoms before the first safe decode, even on a read-only node.
     {module, es_contract_event_envelope} = code:ensure_loaded(es_contract_event_envelope),
     {module, es_contract_message} = code:ensure_loaded(es_contract_message),
+    {module, es_contract_snapshot} = code:ensure_loaded(es_contract_snapshot),
     {ok, #{connection => undefined}}.
 
 -spec handle_call(term(), gen_server:from(), state()) -> {reply, term(), state()}.
@@ -263,11 +284,13 @@ execute_request({fold_all, FoldFun, Acc0, Range}, Connection) ->
     fold_events(Connection, global_query(Range), position, FoldFun, Acc0);
 execute_request({store, Snapshot}, Connection) ->
     store_snapshot(Connection, Snapshot);
-execute_request({load_latest, StreamId}, Connection) ->
-    load_snapshot(Connection, StreamId).
+execute_request({load_latest, StreamId, MaxRevision}, Connection) ->
+    load_snapshot(Connection, StreamId, MaxRevision).
 
 request_error({store, _Snapshot}, Reason) ->
-    {warning, Reason};
+    {error, {storage_failure, Reason}};
+request_error({load_latest, _StreamId, _MaxRevision}, Reason) ->
+    {error, {storage_failure, Reason}};
 request_error(_Request, Reason) ->
     {error, Reason}.
 
@@ -442,45 +465,50 @@ decode_event(Encoded, Columns) ->
         error:badarg -> {error, invalid_encoding}
     end.
 
--spec store_snapshot(pid(), snapshot()) -> ok | {warning, term()}.
-store_snapshot(Connection, #{stream_id := StreamId, sequence := Sequence} = Snapshot) ->
+-spec store_snapshot(pid(), snapshot()) -> ok | {error, {storage_failure, term()}}.
+store_snapshot(
+    Connection, #{headers := #{stream_id := StreamId, revision := Revision}} = Snapshot
+) ->
     case
         epgsql:equery(Connection, ?UPSERT_SNAPSHOT_SQL, [
-            encode(StreamId), Sequence, encode(Snapshot)
+            stream_key(StreamId), Revision, encode(Snapshot)
         ])
     of
         {ok, _Count} ->
             ok;
         {error, Reason} ->
-            {warning, Reason}
+            {error, {storage_failure, Reason}}
     end.
 
--spec load_snapshot(pid(), stream_id()) -> {ok, snapshot()} | {error, not_found}.
-load_snapshot(Connection, StreamId) ->
+%% The `sequence` column holds the snapshot revision.
+-spec load_snapshot(pid(), stream_id(), revision()) ->
+    {ok, snapshot()} | not_found | {error, es_contract_snapshot_store:read_error()}.
+load_snapshot(Connection, StreamId, MaxRevision) ->
     case
         epgsql:equery(
             Connection,
-            "SELECT snapshot FROM es_snapshots WHERE stream_id = $1",
-            [encode(StreamId)]
+            "SELECT snapshot FROM es_snapshots WHERE stream_id = $1 AND sequence <= $2",
+            [stream_key(StreamId), min(MaxRevision, ?MAX_BIGINT)]
         )
     of
-        {ok, _Columns, [{EncodedSnapshot}]} ->
-            try
-                {ok, decode(EncodedSnapshot)}
-            catch
-                Class:Reason ->
-                    error({snapshot_decode_failed, {Class, Reason}})
-            end;
+        {ok, _Columns, [{Encoded}]} ->
+            decode_snapshot(StreamId, MaxRevision, Encoded);
         {ok, _Columns, []} ->
-            {error, not_found};
+            not_found;
         {error, Reason} ->
-            error({snapshot_load_failed, Reason})
+            {error, {storage_failure, Reason}}
     end.
 
--spec encode(term()) -> binary().
+decode_snapshot(StreamId, MaxRevision, Encoded) ->
+    try binary_to_term(Encoded, [safe, used]) of
+        {Snapshot, Used} when Used =:= byte_size(Encoded) ->
+            es_contract_snapshot_store:select(StreamId, MaxRevision, Snapshot);
+        _ ->
+            {error, {corrupted_snapshot, invalid_encoding}}
+    catch
+        error:badarg -> {error, {corrupted_snapshot, invalid_encoding}}
+    end.
+
+-spec encode(event() | snapshot()) -> binary().
 encode(Term) ->
     term_to_binary(Term, [compressed]).
-
--spec decode(binary()) -> term().
-decode(Binary) ->
-    binary_to_term(Binary, [safe]).

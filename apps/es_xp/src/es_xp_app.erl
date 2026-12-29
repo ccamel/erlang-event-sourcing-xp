@@ -11,7 +11,8 @@
 
 start(_StartType, _StartArgs) ->
     {EventStore, SnapshotStore} = es_kernel_app:get_store_context(),
-    {ok, _} = application:ensure_all_started([EventStore, SnapshotStore]),
+    Stores = [Store || Store <- [EventStore, SnapshotStore], Store =/= undefined],
+    {ok, _} = application:ensure_all_started(Stores),
     ok = es_kernel_registry:register(
         bank_account, #{domain => #{runtime => erlang, module => bank_account_aggregate}}
     ),
@@ -26,6 +27,7 @@ start(_StartType, _StartArgs) ->
                         runtime => es_runtime_wasm_qjs,
                         module => QjsModule,
                         source => filename:join(PrivDir, "promotion_campaign.js"),
+                        snapshot_version => 1,
                         timeout => 5000,
                         limits => #{
                             fuel => infinity,

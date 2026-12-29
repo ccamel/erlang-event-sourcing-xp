@@ -16,6 +16,32 @@ store_test_() ->
         fun reject_corrupted_event/0
     ]}.
 
+snapshot_store_test_() ->
+    Backend = #{
+        module => es_store_ets,
+        corrupt => fun corrupt_snapshot/1,
+        reopen => fun() -> ok = es_store_ets:start() end
+    },
+    Setup = fun() ->
+        setup(),
+        ok = es_store_ets:start()
+    end,
+    Stopped = {"a stopped store reports failures", fun stopped_snapshot_store/0},
+    {foreach, Setup, fun teardown/1, [Stopped | es_snapshot_store_cases:test_cases(Backend)]}.
+
+corrupt_snapshot(Stream) ->
+    [Row] = ets:lookup(?SNAPSHOT_TABLE, Stream),
+    true = ets:insert(?SNAPSHOT_TABLE, setelement(4, Row, garbage)).
+
+stopped_snapshot_store() ->
+    ok = es_store_ets:stop(),
+    Stream = {user, <<"stopped">>},
+    ?assertMatch(
+        {error, {storage_failure, _}},
+        es_store_ets:store(es_contract_snapshot:new(Stream, 1, 1, 0, state))
+    ),
+    ?assertMatch({error, {storage_failure, _}}, es_store_ets:load_latest(Stream, 1)).
+
 setup() ->
     application:set_env(es_store_ets, event_table_name, ?EVENT_TABLE),
     application:set_env(es_store_ets, snapshot_table_name, ?SNAPSHOT_TABLE),

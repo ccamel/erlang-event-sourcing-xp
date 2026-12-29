@@ -11,7 +11,7 @@ custom_runtime_aggregate_test() ->
     ok = es_kernel_registry:register(?TYPE, #{domain => domain()}),
     with_store(fun() ->
         replay_without_snapshot(),
-        replay_with_snapshot(),
+        replay_without_version_callback(),
         retry_without_events()
     end).
 
@@ -49,7 +49,7 @@ replay_without_snapshot() ->
             end,
             [First, Second]
         ),
-        ?assertEqual({error, not_found}, es_kernel_store:load_latest(?STORE, Stream))
+        ?assertEqual(not_found, es_kernel_store:load_snapshot(?STORE, Stream, 2))
     end),
     with_aggregate(Id, #{}, fun(Pid) ->
         ?assertEqual(ok, execute(Pid, Id, withdraw, 16)),
@@ -64,17 +64,15 @@ replay_without_snapshot() ->
         )
     end).
 
-replay_with_snapshot() ->
-    Id = <<"snapshot">>,
+%% The test runtime declares no snapshot version, so nothing is ever saved.
+replay_without_version_callback() ->
+    Id = <<"unversioned">>,
     Stream = {?TYPE, Id},
     with_aggregate(Id, #{snapshot_interval => 2}, fun(Pid) ->
         ?assertEqual(ok, execute(Pid, Id, credit, 2)),
         ?assertEqual(ok, execute(Pid, Id, credit, 3)),
         ?assertEqual(ok, execute(Pid, Id, credit, 1)),
-        ?assertMatch(
-            {ok, #{sequence := 2, state := #{balance := 25}}},
-            es_kernel_store:load_latest(?STORE, Stream)
-        )
+        ?assertEqual(not_found, es_kernel_store:load_snapshot(?STORE, Stream, 3))
     end),
     with_aggregate(Id, #{}, fun(Pid) ->
         ?assertEqual(ok, execute(Pid, Id, withdraw, 28)),

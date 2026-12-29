@@ -9,7 +9,8 @@ before publishing it. Both folds return the original versioned envelopes.
 A legacy split log or an incompatible record blocks opening, reading and
 appending; conversion, if needed, is an offline operation.
 
-Snapshots live separately under the configured root directory.
+Snapshots live separately under `snapshots/`, one file per stream named by a
+digest of the exact stream ID, replaced atomically and verified like the log.
 """.
 
 -behaviour(es_contract_event_store).
@@ -22,7 +23,7 @@ Snapshots live separately under the configured root directory.
     fold_all/3,
     append/3,
     store/1,
-    load_latest/1
+    load_latest/2
 ]).
 
 -export_type([
@@ -35,7 +36,7 @@ Snapshots live separately under the configured root directory.
 -type timestamp() :: es_contract_envelope:timestamp().
 -type event() :: es_contract_event_envelope:t().
 -type snapshot() :: es_contract_snapshot:t().
--type snapshot_data() :: es_contract_snapshot:state().
+-type snapshot_data() :: es_contract_aggregate:state().
 
 -type position() :: es_contract_event_store:position().
 -type journal_entry() :: {position(), event()}.
@@ -136,74 +137,74 @@ fold(StreamId, FoldFun, InitialAcc, Range) when is_function(FoldFun, 3) ->
 serialize_to_line(Term) ->
     unicode:characters_to_binary(io_lib:format("~0p.~n", [Term])).
 
--spec store(Snapshot) -> ok | {warning, Reason} when
-    Snapshot :: snapshot(),
-    Reason :: term().
-store(#{aggregate_type := AggregateType, stream_id := StreamId} = Snapshot) ->
-    try
-        BaseName = stream_basename(AggregateType, StreamId),
-        Path = snapshot_file_path(BaseName),
-        ok = ensure_dir(snapshots_dir()),
-        case file:write_file(Path, serialize_to_line(Snapshot), []) of
-            ok -> ok;
-            {error, Error} -> {warning, {write_error, Error}}
-        end
-    catch
-        Class:Reason ->
-            {warning, {Class, Reason}}
-    end.
-
--spec load_latest(StreamId) -> {ok, Snapshot} | {error, not_found} when
-    StreamId :: stream_id(),
-    Snapshot :: snapshot().
-load_latest(StreamId) ->
-    case locate_snapshot_file(StreamId) of
-        {ok, Path} ->
-            case read_terms(Path) of
-                {ok, []} ->
-                    {error, not_found};
-                {ok, Terms} ->
-                    {ok, lists:last(Terms)};
-                {error, Reason} ->
-                    erlang:error(Reason)
-            end;
-        {error, not_found} ->
-            {error, not_found};
+-spec store(snapshot()) -> ok | {error, es_contract_snapshot_store:store_error()}.
+store(Snapshot) ->
+    case es_contract_snapshot:validate(Snapshot) of
+        ok ->
+            global:trans(snapshot_lock_id(), fun() -> replace_snapshot(Snapshot) end);
         {error, Reason} ->
-            erlang:error(Reason)
+            {error, {invalid_snapshot, Reason}}
     end.
 
--spec read_terms(file:filename()) -> {ok, [term()]} | {error, atom() | {integer(), atom(), term()}}.
-read_terms(Path) ->
+-spec replace_snapshot(snapshot()) -> ok | {error, {storage_failure, term()}}.
+replace_snapshot(#{headers := #{stream_id := StreamId, revision := Revision}} = Snapshot) ->
+    Path = snapshot_path(StreamId),
+    case read_snapshot(Path) of
+        {ok, #{headers := #{revision := Latest}}} when is_integer(Latest), Latest > Revision ->
+            ok;
+        {error, {storage_failure, _}} = Error ->
+            Error;
+        _ ->
+            %% Absent, older, or unreadable and therefore repaired.
+            write_snapshot(Path, Snapshot)
+    end.
+
+-spec write_snapshot(file:filename(), snapshot()) -> ok | {error, {storage_failure, term()}}.
+write_snapshot(Path, Snapshot) ->
+    TemporaryPath = temporary_path(Path),
+    Result =
+        maybe
+            ok ?= ensure_dir(snapshots_dir()),
+            ok ?= file:write_file(TemporaryPath, serialize_to_line(Snapshot), [exclusive]),
+            ok ?= verify_terms(TemporaryPath, [Snapshot]),
+            file:rename(TemporaryPath, Path)
+        end,
+    case Result of
+        ok ->
+            ok;
+        {error, Reason} ->
+            _ = file:delete(TemporaryPath),
+            case Reason of
+                {storage_failure, _} -> Result;
+                _ -> {error, {storage_failure, Reason}}
+            end
+    end.
+
+-spec load_latest(stream_id(), revision()) ->
+    {ok, snapshot()} | not_found | {error, es_contract_snapshot_store:read_error()}.
+load_latest(StreamId, MaxRevision) when is_integer(MaxRevision), MaxRevision >= 0 ->
+    case read_snapshot(snapshot_path(StreamId)) of
+        {ok, Snapshot} ->
+            es_contract_snapshot_store:select(StreamId, MaxRevision, Snapshot);
+        Other ->
+            Other
+    end.
+
+-spec read_snapshot(file:filename()) ->
+    {ok, term()} | not_found | {error, es_contract_snapshot_store:read_error()}.
+read_snapshot(Path) ->
     case file:consult(Path) of
-        {ok, Terms} ->
-            {ok, Terms};
+        {ok, [Snapshot]} ->
+            {ok, Snapshot};
+        {ok, _} ->
+            {error, {corrupted_snapshot, invalid_file}};
         {error, enoent} ->
-            {error, not_found};
+            not_found;
+        {error, {_, _, _} = Reason} ->
+            {error, {corrupted_snapshot, Reason}};
         {error, Reason} ->
-            {error, Reason}
+            {error, {storage_failure, Reason}}
     end.
-
--spec locate_snapshot_file(stream_id()) -> {ok, file:filename()} | {error, term()}.
-locate_snapshot_file(StreamId) ->
-    locate_stream_file(snapshots_dir(), sanitize(StreamId), ?SNAPSHOT_EXT).
-
--spec locate_stream_file(string(), string(), string()) ->
-    {ok, string()} | {error, not_found | {ambiguous_stream, [string()]}}.
-locate_stream_file(Dir, Suffix, Ext) ->
-    Pattern = filename:join(Dir, "*" ++ Suffix ++ Ext),
-    case filelib:wildcard(Pattern) of
-        [Path] ->
-            {ok, Path};
-        [] ->
-            {error, not_found};
-        Paths ->
-            {error, {ambiguous_stream, Paths}}
-    end.
-
--spec stream_basename(atom(), stream_id()) -> nonempty_string().
-stream_basename(Domain, {_Domain, AggId}) ->
-    sanitize(Domain) ++ "_" ++ sanitize(AggId).
 
 -spec events_dir() -> file:filename().
 events_dir() ->
@@ -213,9 +214,11 @@ events_dir() ->
 snapshots_dir() ->
     filename:join(root_dir(), ?SNAPSHOTS_SUBDIR).
 
--spec snapshot_file_path(string()) -> file:filename().
-snapshot_file_path(BaseName) ->
-    filename:join(snapshots_dir(), BaseName ++ ?SNAPSHOT_EXT).
+-spec snapshot_path(stream_id()) -> file:filename().
+snapshot_path(StreamId) ->
+    Digest = crypto:hash(sha256, term_to_binary(StreamId, [deterministic])),
+    Name = binary_to_list(binary:encode_hex(Digest)) ++ ?SNAPSHOT_EXT,
+    filename:join(snapshots_dir(), Name).
 
 -spec root_dir() -> file:filename().
 root_dir() ->
@@ -224,38 +227,6 @@ root_dir() ->
 -spec ensure_dir(string()) -> ok | {error, atom()}.
 ensure_dir(Dir) ->
     filelib:ensure_dir(filename:join(Dir, ".keep")).
-
--spec sanitize(atom() | binary() | string() | stream_id()) -> string().
-sanitize({Domain, AggId}) ->
-    sanitize(Domain) ++ "_" ++ sanitize(AggId);
-sanitize(Value) when is_atom(Value) ->
-    sanitize_component(atom_to_list(Value));
-sanitize(Value) when is_binary(Value) ->
-    sanitize_component(binary_to_list(Value));
-sanitize(Value) when is_list(Value) ->
-    sanitize_component(Value).
-
--spec sanitize_component(string()) -> string().
-sanitize_component(Value) ->
-    lists:map(
-        fun
-            ($/) -> $_;
-            ($\\) -> $_;
-            ($:) -> $_;
-            ($\n) -> $_;
-            ($\r) -> $_;
-            ($\t) -> $_;
-            ($*) -> $_;
-            ($?) -> $_;
-            ($") -> $_;
-            ($<) -> $_;
-            ($>) -> $_;
-            ($|) -> $_;
-            ($\s) -> $_;
-            (Char) -> Char
-        end,
-        Value
-    ).
 
 -spec to_string(list() | binary() | atom()) -> string().
 to_string(Value) when is_list(Value) ->
@@ -375,13 +346,13 @@ is_legacy_event_file(Name) ->
 -spec replace_journal([journal_entry()]) -> ok | {error, term()}.
 replace_journal(Entries) ->
     Path = journal_path(),
-    TemporaryPath = journal_temporary_path(Path),
+    TemporaryPath = temporary_path(Path),
     maybe
         ok ?= ensure_dir(root_dir()),
         {ok, Device} ?= file:open(TemporaryPath, [write, raw, binary, exclusive]),
         maybe
             ok ?= write_journal(Device, Entries),
-            ok ?= verify_journal(TemporaryPath, Entries),
+            ok ?= verify_terms(TemporaryPath, Entries),
             ok ?= file:rename(TemporaryPath, Path)
         else
             {error, _} = Error ->
@@ -391,11 +362,11 @@ replace_journal(Entries) ->
     end.
 
 %% Pretty-printing can succeed for values that cannot be read back, e.g. references.
--spec verify_journal(file:filename(), [journal_entry()]) ->
+-spec verify_terms(file:filename(), [journal_entry() | snapshot()]) ->
     ok | {error, atom() | {storage_failure, {encoding_failed, non_roundtrippable_term}}}.
-verify_journal(Path, Entries) ->
+verify_terms(Path, Terms) ->
     case file:consult(Path) of
-        {ok, Entries} -> ok;
+        {ok, Terms} -> ok;
         {error, Reason} when is_atom(Reason) -> {error, Reason};
         _ -> {error, {storage_failure, {encoding_failed, non_roundtrippable_term}}}
     end.
@@ -419,12 +390,16 @@ write_journal(Device, Entries) ->
 lock_id() ->
     {{?MODULE, filename:absname(root_dir())}, self()}.
 
+%% Snapshot replacement never holds the journal lock.
+snapshot_lock_id() ->
+    {{?MODULE, {snapshots, filename:absname(root_dir())}}, self()}.
+
 -spec journal_path() -> file:filename().
 journal_path() ->
     filename:join(root_dir(), ?JOURNAL_FILE).
 
--spec journal_temporary_path(file:filename()) -> file:filename().
-journal_temporary_path(Path) ->
+-spec temporary_path(file:filename()) -> file:filename().
+temporary_path(Path) ->
     Path ++ ".tmp." ++ integer_to_list(erlang:unique_integer([positive, monotonic])).
 
 -spec legacy_global_index_path() -> file:filename().

@@ -56,6 +56,58 @@ unreadable_append_preserves_history_test() ->
         )
     end).
 
+snapshot_store_test_() ->
+    Backend = #{
+        module => es_store_file,
+        corrupt => fun(_) -> ok = file:write_file(snapshot_file(), <<"{">>) end,
+        reopen => fun() ->
+            ok = es_store_file:stop(),
+            ok = es_store_file:start()
+        end
+    },
+    Cases = [
+        {"unencodable state preserves the snapshot", fun unencodable_snapshot/0},
+        {"a snapshot of another stream is corruption", fun misplaced_snapshot/0}
+        | es_snapshot_store_cases:test_cases(Backend)
+    ],
+    {foreach, fun setup_snapshots/0, fun teardown_snapshots/1, Cases}.
+
+setup_snapshots() ->
+    Root = filename:join([
+        "_build", "test", "es_store_file", integer_to_list(erlang:unique_integer([positive]))
+    ]),
+    ok = application:set_env(es_store_file, root_dir, Root),
+    ok = es_store_file:start(),
+    Root.
+
+teardown_snapshots(Root) ->
+    ok = application:unset_env(es_store_file, root_dir),
+    ok = file:del_dir_r(Root).
+
+%% The only snapshot file of the current root.
+snapshot_file() ->
+    {ok, Root} = application:get_env(es_store_file, root_dir),
+    [Path] = filelib:wildcard(filename:join([Root, "snapshots", "*.snap"])),
+    Path.
+
+unencodable_snapshot() ->
+    Snapshot = es_contract_snapshot:new(?STREAM, 1, 1, 0, state),
+    ok = es_store_file:store(Snapshot),
+    ?assertMatch(
+        {error, {storage_failure, {encoding_failed, _}}},
+        es_store_file:store(es_contract_snapshot:new(?STREAM, 2, 1, 0, make_ref()))
+    ),
+    ?assertEqual({ok, Snapshot}, es_store_file:load_latest(?STREAM, 2)),
+    ?assertEqual([], filelib:wildcard(snapshot_file() ++ ".tmp.*")).
+
+misplaced_snapshot() ->
+    ok = es_store_file:store(es_contract_snapshot:new(?STREAM, 1, 1, 0, state)),
+    Other = es_contract_snapshot:new({account, other}, 1, 1, 0, state),
+    ok = file:write_file(snapshot_file(), line(Other)),
+    ?assertEqual(
+        {error, {corrupted_snapshot, stream_mismatch}}, es_store_file:load_latest(?STREAM, 1)
+    ).
+
 assert_blocked(Path, Reason, Second) ->
     {ok, Original} = file:read_file(Path),
     Failure = {error, {corrupted_event, Reason}},

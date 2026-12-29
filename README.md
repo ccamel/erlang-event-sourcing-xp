@@ -35,7 +35,7 @@ This project is an ongoing exploration of that convergence. A playground for arc
 - **Aggregate Manager** — a singleton router that spins up aggregates on demand via the dynamic supervisor, rehydrates them from persisted events, monitors them, and passivates idle instances.
 - **Event Store** — a behaviour-driven abstraction with ETS, file, Mnesia, and PostgreSQL backends; per-stream replay for aggregates; and global-position replay for read-side projections.
 - **Domain runtimes** — native Erlang domains or external runtime modules implementing `es_contract_domain`; the optional `es_runtime_wasm` application executes sandboxed QuickJS/WebAssembly domains.
-- **Snapshots** — automatic checkpointing so rehydration only applies events after the snapshot.
+- **Snapshots** — optional, versioned checkpoints of committed state. They are saved but not yet read: rehydration replays the whole stream.
 - **Passivation** — idle aggregates are shut down cleanly and will rehydrate from the store on the next command.
 
 ## Let's play
@@ -108,7 +108,7 @@ This project is structured around the core principles of Event Sourcing:
 ### Kernel application & supervision
 
 - `es_contract` is an OTP-only library. Native domains, store adapters and runtimes can use its types, constructors and behaviours without `es_kernel`. The runtime descriptor type is `es_contract_domain:descriptor()`. Projection behaviours stay in `es_projection`.
-- Starting a store or runtime does not start `es_kernel`. Configure `event_store` and `snapshot_store` (both default to `es_store_ets`), then start the selected stores and kernel, e.g. `application:ensure_all_started([es_store_ets, es_kernel])`. The `es_xp` host ensures both configured stores are running before starting its projection and HTTP listener.
+- Starting a store or runtime does not start `es_kernel`. Configure `event_store` (defaults to `es_store_ets`) and, optionally, `snapshot_store` (unset by default), then start the selected stores and kernel, e.g. `application:ensure_all_started([es_store_ets, es_kernel])`. The `es_xp` host ensures the configured stores are running before starting its projection and HTTP listener.
 - The top-level supervisor (`es_kernel_sup`) starts:
   - `es_kernel_aggregate_sup`: a dynamic supervisor that spawns `es_kernel_aggregate` processes on demand.
   - `es_kernel_mgr_aggregate`: a registered singleton that routes commands to aggregates and keeps track of live PIDs.
@@ -116,15 +116,15 @@ This project is structured around the core principles of Event Sourcing:
 
 ### Store abstraction
 
-The store layer separates domain logic from persistence concerns through two behaviour contracts: `es_contract_event_store` for event persistence and `es_contract_snapshot_store` for snapshot optimization. Backends implement these behaviours, and aggregates interact with stores through the unified `es_kernel_store` API.
+The store layer separates domain logic from persistence concerns through two behaviour contracts: `es_contract_event_store` for event persistence and `es_contract_snapshot_store` for optional snapshots. Backends implement these behaviours, and aggregates interact with stores through the unified `es_kernel_store` API.
 
 #### Event Store
 
 The event store is the heart of event sourcing persistence, designed as a `behaviour` (`es_contract_event_store`) that backends implement. It guarantees **ordering** (events replayed in sequence or global position order), **atomicity** (all-or-nothing persistence), and **immutability** (events never modified).
 
 Events carry a stream-local `sequence`: `0` denotes an empty stream, the first
-event has sequence `1`, and committed batches are contiguous. Snapshot sequences
-refer to the last applied event.
+event has sequence `1`, and committed batches are contiguous. A snapshot
+`revision` is the sequence of the last event applied to it.
 Store backends also assign a monotonically increasing global `position`, separate
 from the event map, for projections and global replay. Positions need not be
 contiguous (for example after a PostgreSQL rollback).
@@ -243,9 +243,8 @@ A rejection or success without events leaves no record; retrying evaluates
 the command again.
 
 Each aggregate rebuilds an in-memory index of committed command IDs by scanning
-its stream on startup, including events before any snapshot. The index grows
-with the number of distinct committed IDs. Snapshots still avoid applying
-earlier events to the domain state.
+its stream on startup. The index grows with the number of distinct committed
+IDs.
 
 #### Projections
 
@@ -321,45 +320,37 @@ runner process directly.
 
 #### Snapshot Store
 
-Snapshots checkpoint aggregate state so rehydration can skip applying older
-events. Events remain the source of truth.
+A snapshot is a disposable copy of one stream's state. Events remain the source
+of truth, and the kernel runs without any snapshot store.
 
-The bundled backends retain one snapshot per stream, replacing it when a new
-snapshot is stored.
+```erlang
+#{
+    headers => #{stream_id => StreamId, revision => Revision,
+                 snapshot_version => Version, recorded_at => RecordedAt},
+    metadata => #{},
+    data => State
+}
+```
+
+`revision` is the sequence of the last event applied to `data`.
+`snapshot_version` is a positive integer declared by the domain.
 
 **Required Callbacks:**
 
 ```erlang
-% Persists a snapshot; returns warning instead of crashing on failure
--callback store(Snapshot) -> ok | {warning, Reason}
-    when Snapshot :: es_contract_snapshot:t(),
-         Reason :: term().
+-callback store(es_contract_snapshot:t()) ->
+    ok | {error, es_contract_snapshot_store:store_error()}.
 
-% Retrieves the most recent snapshot for a stream
--callback load_latest(StreamId) -> {ok, Snapshot} | {error, not_found}
-    when StreamId :: es_contract_snapshot:stream_id(),
-         Snapshot :: es_contract_snapshot:t().
+-callback load_latest(es_contract_stream:id(), MaxRevision) ->
+    {ok, es_contract_snapshot:t()}
+    | not_found
+    | {error, es_contract_snapshot_store:read_error()}.
 ```
 
-**How Snapshots Work:**
-
-1. **On aggregate startup**: `load_latest/1` fetches the most recent snapshot (if available)
-2. **Replay optimization**: Only events _after_ the snapshot sequence are applied to domain state; earlier events contribute their command IDs.
-3. **Automatic checkpointing**: When `snapshot_interval` is configured (e.g., `10`), snapshots save at sequence multiples (10, 20, 30...)
-
-**Configuring Snapshots:**
-
-Set `snapshot_interval` per aggregate or globally via `es_kernel` application environment:
-
-```erlang
-% Global default in sys.config
-{es_kernel, [{snapshot_interval, 10}]}
-
-% Or programmatically
-application:set_env(es_kernel, snapshot_interval, 10)
-```
-
-Setting `snapshot_interval => 0` (default) disables automatic snapshotting.
+`store/1` atomically publishes a first or higher revision, replaces an equal one
+and ignores a lower one with `ok`. `load_latest/2` requires a finite bound and
+never returns a newer revision. The bundled backends retain one snapshot per
+stream, so a bound below it yields `not_found`.
 
 #### Additional future features
 
@@ -407,11 +398,11 @@ The `aggregate` provides:
 
 - A [behaviour](https://www.erlang.org/doc/system/design_principles.html#behaviours) for domain-specific modules to implement.
 - A generic [OTP](https://www.erlang.org/doc/system/design_principles.html) [gen_server](https://www.erlang.org/doc/apps/stdlib/gen_server.html) that:
-  - Rehydrates state from events on startup (with optional snapshot loading).
+  - Rehydrates state from events on startup.
   - Processes commands to produce events.
   - Applies events to evolve internal state.
   - Automatically passivates (shuts down) after inactivity.
-  - Saves snapshots at configurable intervals for optimization.
+  - Optionally saves snapshots of committed state at configurable intervals.
 
 The following diagram shows how the system processes a command using the event-sourced aggregate infrastructure.
 
@@ -585,37 +576,32 @@ When no messages are received within the timeout window:
 
 #### Snapshots
 
-Snapshots speed up rehydration by skipping domain event application up to the snapshot sequence.
+Snapshots are saved after commits but are not read on rehydration yet: the
+kernel has no trustworthy revision bound, so it replays the whole stream.
 
-**How it works:**
+A snapshot is saved when all of these hold:
 
-1. **On startup**, the aggregate:
+- `snapshot_interval` is positive and the committed revision is a multiple of it
+  (with `10`: revisions 10, 20, 30...);
+- a `snapshot_store` is configured;
+- the domain declares a version: `snapshot_version/0` for a native domain,
+  `snapshot_version/1` for a runtime module. The QuickJS runtime reads the
+  `snapshot_version` key of its descriptor.
 
-   - Attempts to load the latest snapshot from the event store
-   - If found, initializes state from the snapshot
-   - Reads older events for command IDs, but only applies events after the snapshot sequence
-
-2. **During command processing**, snapshots are automatically created when:
-   - A `snapshot_interval` is configured (e.g., `10`)
-   - The current sequence number is a multiple of the interval
-   - For example, with `snapshot_interval => 10`, snapshots are saved at sequences 10, 20, 30, etc.
+A failed save is logged and never affects the committed events.
 
 **Configuration:**
 
 ```erlang
-% Create aggregate with snapshots every 10 events
-es_kernel_aggregate:start_link(
-    bank_account_aggregate,
-    es_store_ets,
-    <<"account-123">>,
-    #{
-        timeout => 5000,
-        snapshot_interval => 10  % Save snapshot every 10 events
-    }
-).
+% sys.config
+{es_kernel, [
+    {snapshot_store, es_store_ets},
+    {snapshot_interval, 10}
+]}
 ```
 
-Setting `snapshot_interval => 0` (the default) disables automatic snapshotting.
+`snapshot_interval` can also be passed to `es_kernel_aggregate:start_link/4`.
+`0` (the default) disables snapshotting.
 
 ### Aggregate Manager
 

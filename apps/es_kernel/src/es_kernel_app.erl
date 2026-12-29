@@ -50,11 +50,12 @@ Retrieves the store context from the application environment.
 Reads the configured event_store and snapshot_store modules from the
 es_kernel application environment and constructs a store_context() tuple.
 
-Function returns `{EventStore, SnapshotStore}` where both are module names.
+Function returns `{EventStore, SnapshotStore}`. `SnapshotStore` is `undefined`
+when `snapshot_store` is not configured.
 """.
 -spec get_store_context() -> es_kernel_store:store_context().
 get_store_context() ->
-    {get_env_or_crash(event_store), get_env_or_crash(snapshot_store)}.
+    {get_env_or_crash(event_store), application:get_env(es_kernel, snapshot_store, undefined)}.
 
 -doc """
 Retrieves aggregate options from the application environment.

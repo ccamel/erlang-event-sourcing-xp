@@ -1,6 +1,8 @@
 -module(es_kernel_store_snapshot_stub).
 
--export([start/0, stop/0, store/1, load_latest/1]).
+-behaviour(es_contract_snapshot_store).
+
+-export([start/0, stop/0, store/1, load_latest/2]).
 
 -define(TABLE, ?MODULE).
 
@@ -35,16 +37,21 @@ stop() ->
     end.
 
 -spec store(es_contract_snapshot:t()) -> ok.
-store(#{stream_id := StreamId} = Snapshot) ->
-    ets:insert(?TABLE, {StreamId, Snapshot}),
-    ok.
-
--spec load_latest(es_contract_stream:id()) ->
-    {ok, es_contract_snapshot:t()} | {error, not_found}.
-load_latest(StreamId) ->
+store(#{headers := #{stream_id := StreamId, revision := Revision}} = Snapshot) ->
     case ets:lookup(?TABLE, StreamId) of
-        [{_, Snapshot}] ->
+        [{_, #{headers := #{revision := Latest}}}] when Latest > Revision ->
+            ok;
+        _ ->
+            true = ets:insert(?TABLE, {StreamId, Snapshot}),
+            ok
+    end.
+
+-spec load_latest(es_contract_stream:id(), es_contract_aggregate:revision()) ->
+    {ok, es_contract_snapshot:t()} | not_found.
+load_latest(StreamId, MaxRevision) ->
+    case ets:lookup(?TABLE, StreamId) of
+        [{_, #{headers := #{revision := Revision}} = Snapshot}] when Revision =< MaxRevision ->
             {ok, Snapshot};
-        [] ->
-            {error, not_found}
+        _ ->
+            not_found
     end.

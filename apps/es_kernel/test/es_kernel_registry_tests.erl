@@ -88,7 +88,7 @@ registration_validation_test() ->
     ?assertEqual({ok, D}, es_kernel_registry:domain(T)),
     {ok, S} = es_kernel_registry:event_schema(T),
     ?assertEqual({ok, 3}, es_kernel_event_schema:current_version(S, deposited)),
-    ?assertEqual(undefined, es_kernel_domain:snapshot_version(D)).
+    ?assertEqual({ok, 1}, es_kernel_domain:snapshot_version(D)).
 
 read_only_registration_test() ->
     lists:foreach(

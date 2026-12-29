@@ -4,7 +4,10 @@
 
 %% Callbacks implementation
 
--export([init/0, handle_command/2, apply_event/2]).
+-export([init/0, handle_command/2, apply_event/2, snapshot_version/0]).
+
+snapshot_version() ->
+    1.
 
 init() ->
     #{balance => 0}.

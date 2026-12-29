@@ -17,7 +17,7 @@ fresh tables rather than reusing a legacy journal.
     fold_all/3,
     append/3,
     store/1,
-    load_latest/1
+    load_latest/2
 ]).
 
 -export_type([
@@ -29,7 +29,7 @@ fresh tables rather than reusing a legacy journal.
 -type timestamp() :: non_neg_integer().
 -type event() :: es_contract_event_envelope:t().
 -type snapshot() :: es_contract_snapshot:t().
--type snapshot_data() :: es_contract_snapshot:state().
+-type snapshot_data() :: es_contract_aggregate:state().
 
 -record(event_record, {
     key :: es_contract_event_envelope:key(),
@@ -41,8 +41,7 @@ fresh tables rather than reusing a legacy journal.
 
 -record(snapshot_record, {
     stream_id :: stream_id(),
-    sequence :: es_contract_snapshot:sequence(),
-    timestamp :: non_neg_integer(),
+    revision :: es_contract_aggregate:revision(),
     snapshot :: snapshot()
 }).
 
@@ -227,35 +226,48 @@ delete_table(Table) ->
             ets:delete(Table)
     end.
 
--spec store(Snapshot) -> ok | {warning, Reason} when
-    Snapshot :: snapshot(),
-    Reason :: term().
-store(
-    #{stream_id := StreamId, sequence := Sequence, metadata := #{timestamp := Timestamp}} = Snapshot
-) ->
-    try
-        Record = #snapshot_record{
-            stream_id = StreamId,
-            sequence = Sequence,
-            timestamp = Timestamp,
-            snapshot = Snapshot
-        },
-        true = ets:insert(snapshot_table_name(), Record),
-        ok
-    catch
-        Class:Reason ->
-            {warning, {Class, Reason}}
+-spec store(snapshot()) -> ok | {error, es_contract_snapshot_store:store_error()}.
+store(Snapshot) ->
+    case es_contract_snapshot:validate(Snapshot) of
+        ok ->
+            %% Compare and replace under a lock of its own, never the append lock.
+            global:trans(
+                {{?MODULE, snapshot}, self()},
+                fun() -> replace_snapshot(Snapshot) end,
+                [node()],
+                infinity
+            );
+        {error, Reason} ->
+            {error, {invalid_snapshot, Reason}}
     end.
 
--spec load_latest(StreamId) -> {ok, Snapshot} | {error, not_found} when
-    StreamId :: stream_id(),
-    Snapshot :: snapshot().
-load_latest(StreamId) ->
-    case ets:lookup(snapshot_table_name(), StreamId) of
+replace_snapshot(#{headers := #{stream_id := StreamId, revision := Revision}} = Snapshot) ->
+    Table = snapshot_table_name(),
+    Record = #snapshot_record{stream_id = StreamId, revision = Revision, snapshot = Snapshot},
+    try
+        case ets:lookup(Table, StreamId) of
+            [#snapshot_record{revision = Latest}] when Latest > Revision ->
+                ok;
+            _ ->
+                true = ets:insert(Table, Record),
+                ok
+        end
+    catch
+        error:badarg ->
+            {error, {storage_failure, table_unavailable}}
+    end.
+
+-spec load_latest(stream_id(), es_contract_aggregate:revision()) ->
+    {ok, snapshot()} | not_found | {error, es_contract_snapshot_store:read_error()}.
+load_latest(StreamId, MaxRevision) when is_integer(MaxRevision), MaxRevision >= 0 ->
+    try ets:lookup(snapshot_table_name(), StreamId) of
         [#snapshot_record{snapshot = Snapshot}] ->
-            {ok, Snapshot};
+            es_contract_snapshot_store:select(StreamId, MaxRevision, Snapshot);
         [] ->
-            {error, not_found}
+            not_found
+    catch
+        error:badarg ->
+            {error, {storage_failure, table_unavailable}}
     end.
 
 -spec fold_all(Fun, Acc0, Range) -> {ok, Acc1} | {error, Reason} when
