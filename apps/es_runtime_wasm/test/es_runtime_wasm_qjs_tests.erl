@@ -53,26 +53,12 @@ setup() ->
     ScratchDir = fixture_path("scratch"),
     _ = file:del_dir_r(ScratchDir),
     application:set_env(es_runtime_wasm, wasm_scratch_dir, ScratchDir),
-    {ok, StartedApps} = application:ensure_all_started(es_runtime_wasm),
+    {ok, StartedApps} = application:ensure_all_started([es_store_ets, es_runtime_wasm, es_kernel]),
     register_domains(QjsModule, SourcePath),
-    StoreContext = es_kernel_app:get_store_context(),
-    {EventStore, SnapshotStore} = StoreContext,
-    EventStore:start(),
-    case SnapshotStore =:= EventStore of
-        true -> ok;
-        false -> SnapshotStore:start()
-    end,
-    {StoreContext, StartedApps, Env}.
+    {StartedApps, Env}.
 
-teardown({{EventStore, SnapshotStore}, StartedApps, Env}) ->
+teardown({StartedApps, Env}) ->
     lists:foreach(fun application:stop/1, lists:reverse(StartedApps)),
-    case SnapshotStore =:= EventStore of
-        true ->
-            EventStore:stop();
-        false ->
-            SnapshotStore:stop(),
-            EventStore:stop()
-    end,
     _ = file:del_dir_r(fixture_path("scratch")),
     _ = file:delete(fixture_path("invalid-json.js")),
     _ = file:delete(fixture_path("invalid-domain.js")),

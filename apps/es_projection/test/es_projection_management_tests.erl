@@ -23,16 +23,14 @@ suite_test_() ->
     {foreach, fun setup/0, fun teardown/1, Tests}.
 
 setup() ->
-    es_store_ets:start(),
     {DefaultPg, OwnsDefaultPg} = ensure_default_pg(),
-    {ok, _Started} = application:ensure_all_started(es_projection),
-    {DefaultPg, OwnsDefaultPg}.
+    {ok, Started} = application:ensure_all_started([es_store_ets, es_kernel, es_projection]),
+    {DefaultPg, OwnsDefaultPg, Started}.
 
-teardown({DefaultPg, OwnsDefaultPg}) ->
+teardown({DefaultPg, OwnsDefaultPg, Started}) ->
     _ = es_projection:stop(collect_projection),
     _ = es_projection:stop(failing_projection),
-    application:stop(es_projection),
-    es_store_ets:stop(),
+    lists:foreach(fun application:stop/1, lists:reverse(Started)),
     case OwnsDefaultPg andalso is_process_alive(DefaultPg) of
         true ->
             gen_server:stop(DefaultPg);

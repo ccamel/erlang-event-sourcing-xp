@@ -13,7 +13,7 @@ network, deterministic random input, bounded memory, and a killable process.
 -define(DEFAULT_TIMEOUT, 5000).
 -define(DEFAULT_LIMITS, #{fuel => infinity, max_memory_pages => 4096}).
 
--spec init(es_kernel_registry:domain()) -> es_contract_aggregate:aggregate_state().
+-spec init(es_contract_domain:descriptor()) -> es_contract_aggregate:aggregate_state().
 init(Domain) ->
     case invoke(Domain, #{<<"op">> => <<"init">>}) of
         {ok, #{<<"state">> := State}} -> State;
@@ -22,7 +22,7 @@ init(Domain) ->
     end.
 
 -spec handle_command(
-    es_kernel_registry:domain(),
+    es_contract_domain:descriptor(),
     es_contract_command:t(),
     es_contract_aggregate:aggregate_state()
 ) -> {ok, [es_contract_event:payload()]} | {error, term()}.
@@ -47,7 +47,7 @@ handle_command(Domain, Command, State) ->
     end.
 
 -spec apply_event(
-    es_kernel_registry:domain(),
+    es_contract_domain:descriptor(),
     es_contract_event:payload(),
     es_contract_aggregate:aggregate_state()
 ) -> es_contract_aggregate:aggregate_state().
@@ -59,7 +59,7 @@ apply_event(Domain, Event, State) ->
         {error, Reason} -> error({domain_apply_failed, Reason})
     end.
 
--spec event_type(es_kernel_registry:domain(), es_contract_event:payload()) ->
+-spec event_type(es_contract_domain:descriptor(), es_contract_event:payload()) ->
     es_contract_event:type().
 event_type(_Domain, #{<<"type">> := Type}) when is_binary(Type), byte_size(Type) > 0 ->
     Type;
@@ -80,7 +80,7 @@ validate_events(Events) ->
         false -> {error, {invalid_domain_events, Events}}
     end.
 
--spec invoke(es_kernel_registry:domain(), map()) -> {ok, term()} | {error, term()}.
+-spec invoke(es_contract_domain:descriptor(), map()) -> {ok, term()} | {error, term()}.
 invoke(#{module := ModulePath, source := SourcePath} = Domain, Input) ->
     Timeout = maps:get(timeout, Domain, ?DEFAULT_TIMEOUT),
     Limits = maps:merge(?DEFAULT_LIMITS, maps:get(limits, Domain, #{})),

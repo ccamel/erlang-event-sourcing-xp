@@ -21,7 +21,7 @@ after five idle seconds; dispatch again to see it rehydrate from ETS.
 
 EOF
 exec erl +S 1:1 +SDcpu 1 +SDio 1 +A 1 -config sys -eval '
-    {ok, _} = application:ensure_all_started(es_xp),
+    {ok, _} = application:ensure_all_started([es_store_ets, es_xp]),
     logger:notice("es_xp started with the ETS event and snapshot stores"),
     case observer:start() of
         ok -> ok;

@@ -1,8 +1,8 @@
 {application, es_store_postgres, [
-    {description, "PostgreSQL backend for es_kernel"},
+    {description, "PostgreSQL event and snapshot store"},
     {vsn, "0.1.0"},
     {registered, [es_store_postgres, es_store_postgres_sup]},
-    {applications, [kernel, stdlib, epgsql, es_kernel]},
+    {applications, [kernel, stdlib, epgsql, es_contract]},
     {env, []},
     {modules, [es_store_postgres, es_store_postgres_app, es_store_postgres_sup]},
     {mod, {es_store_postgres_app, []}},

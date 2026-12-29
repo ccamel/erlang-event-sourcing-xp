@@ -34,8 +34,12 @@ store_contract(StreamId) ->
     ConcurrentStreamId = {postgres_store_test, {concurrent, element(2, StreamId)}},
     ConcurrentEventA = event(ConcurrentStreamId, 1, concurrent_a),
     ConcurrentEventB = event(ConcurrentStreamId, 1, concurrent_b),
-    Snapshot1 = es_kernel_store:new_snapshot(postgres_store_test, StreamId, 1, 1, #{value => 1}),
-    Snapshot2 = es_kernel_store:new_snapshot(postgres_store_test, StreamId, 2, 2, #{value => 2}),
+    Snapshot1 = es_contract_snapshot:new(
+        postgres_store_test, StreamId, 1, #{timestamp => 1}, #{value => 1}
+    ),
+    Snapshot2 = es_contract_snapshot:new(
+        postgres_store_test, StreamId, 2, #{timestamp => 2}, #{value => 2}
+    ),
     [
         ?_assertEqual(ok, es_store_postgres:start()),
         ?_assertEqual({ok, 0}, es_store_postgres:append(StreamId, 0, [])),
@@ -142,14 +146,12 @@ event(StreamId, Sequence, Type) ->
     event(StreamId, Sequence, Type, #{}).
 
 event(StreamId, Sequence, Type, Context) ->
-    es_kernel_store:new_event(
-        StreamId,
+    es_contract_event:new(
         postgres_store_test,
         Type,
+        StreamId,
         Sequence,
-        [],
-        Sequence,
-        #{context => Context},
+        #{timestamp => Sequence, context => Context},
         #{}
     ).
 

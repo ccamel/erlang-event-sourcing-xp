@@ -10,6 +10,8 @@
 -export([start/2, stop/1]).
 
 start(_StartType, _StartArgs) ->
+    {EventStore, SnapshotStore} = es_kernel_app:get_store_context(),
+    {ok, _} = application:ensure_all_started([EventStore, SnapshotStore]),
     ok = es_kernel_registry:register(
         bank_account, #{runtime => erlang, module => bank_account_aggregate}
     ),

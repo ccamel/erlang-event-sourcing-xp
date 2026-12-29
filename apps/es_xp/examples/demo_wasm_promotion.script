@@ -46,7 +46,7 @@ application:set_env(
 ),
 
 io:format("~n[1] starting the Erlang event-sourcing stack~n", []),
-{ok, _} = application:ensure_all_started(es_xp),
+{ok, _} = application:ensure_all_started([es_store_ets, es_xp]),
 
 CampaignId = <<"autumn-2026">>,
 Dispatch = fun(Type, Payload) ->

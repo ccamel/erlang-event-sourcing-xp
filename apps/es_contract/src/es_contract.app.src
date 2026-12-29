@@ -1,0 +1,18 @@
+{application, es_contract, [
+    {description, "Shared event sourcing types, constructors and behaviours"},
+    {vsn, "0.1.0"},
+    {registered, []},
+    {applications, [kernel, stdlib, crypto]},
+    {modules, [
+        es_contract_aggregate,
+        es_contract_command,
+        es_contract_domain,
+        es_contract_event,
+        es_contract_event_store,
+        es_contract_range,
+        es_contract_snapshot,
+        es_contract_snapshot_store
+    ]},
+    {licenses, ["BSD 3-Clause"]},
+    {links, []}
+]}.

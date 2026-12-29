@@ -4,6 +4,8 @@ FROM erlang:29.1.0.0-alpine@sha256:f675b33f2a96c634374e2424f8dae7c9bedaed81d6163
 RUN apk add --no-cache bash build-base git
 WORKDIR /src
 COPY rebar.config rebar.lock ./
+COPY tools/rebar3_commitlint/ tools/rebar3_commitlint/
+COPY apps/es_contract/ apps/es_contract/
 COPY apps/es_kernel/ apps/es_kernel/
 COPY apps/es_projection/ apps/es_projection/
 COPY apps/es_store_ets/ apps/es_store_ets/

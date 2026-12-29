@@ -2,8 +2,8 @@
 -moduledoc """
 Defines the runtime boundary for event-sourced domains outside the native path.
 
-Register `#{runtime => RuntimeModule, ...}` with `es_kernel_registry`. The runtime
-module implements these callbacks; the complete descriptor is their first
+The host registers `#{runtime => RuntimeModule, ...}`. The runtime module
+implements these callbacks; the complete descriptor is their first
 argument. Only `runtime` belongs to the kernel. All other descriptor fields,
 validation, guest protocols, execution resources, deadlines and cleanup belong
 to the runtime. Descriptors are immutable startup configuration, not mutable
@@ -25,12 +25,18 @@ become domain state or silently skip an event. Exceptions propagate to the
 aggregate's OTP lifecycle; the dispatch layer does not catch or translate them.
 """.
 
+-export_type([descriptor/0]).
+
+-type descriptor() ::
+    #{runtime := erlang, module := module()}
+    | #{runtime := module(), term() => term()}.
+
 -doc """
 Return initial state before every rehydration, even when a snapshot is available.
 The same descriptor must always produce the same initial state.
 """.
 -callback init(Domain) -> es_contract_aggregate:aggregate_state() when
-    Domain :: es_kernel_registry:domain().
+    Domain :: descriptor().
 
 -doc """
 Decide a command against current state without changing that state.
@@ -39,7 +45,7 @@ Return zero or more event payloads to persist and apply, or reject with a reason
 -callback handle_command(Domain, Command, State) ->
     {ok, [es_contract_event:payload()]} | {error, term()}
 when
-    Domain :: es_kernel_registry:domain(),
+    Domain :: descriptor(),
     Command :: es_contract_command:t(),
     State :: es_contract_aggregate:aggregate_state().
 
@@ -48,12 +54,12 @@ Apply one event deterministically, both after successful append and during repla
 Snapshot state and replayed state must be interchangeable inputs.
 """.
 -callback apply_event(Domain, Event, State0) -> State1 when
-    Domain :: es_kernel_registry:domain(),
+    Domain :: descriptor(),
     Event :: es_contract_event:payload(),
     State0 :: es_contract_aggregate:aggregate_state(),
     State1 :: es_contract_aggregate:aggregate_state().
 
 -doc "Return the canonical event type for a payload before persistence.".
 -callback event_type(Domain, Event) -> es_contract_event:type() when
-    Domain :: es_kernel_registry:domain(),
+    Domain :: descriptor(),
     Event :: es_contract_event:payload().

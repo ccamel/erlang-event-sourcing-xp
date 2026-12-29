@@ -1,8 +1,8 @@
 {application, es_store_mnesia, [
-    {description, "Mnesia backend for es_kernel"},
+    {description, "Mnesia event and snapshot store"},
     {vsn, "0.1.0"},
     {registered, []},
-    {applications, [kernel, stdlib, mnesia, es_kernel]},
+    {applications, [kernel, stdlib, mnesia, es_contract]},
     {env, []},
     {modules, [es_store_mnesia, es_store_mnesia_app, es_store_mnesia_sup]},
     {mod, {es_store_mnesia_app, []}},

@@ -50,7 +50,7 @@ The demo needs a browser with WebAssembly JSPI; use current Chrome or Edge on a 
 
 ### Local Erlang shell
 
-Start the Erlang [shell](https://www.erlang.org/docs/29/man/shell.html) and run the following commands to play with the `es_xp` example application. `es_xp` depends on `es_store_ets` and `es_kernel`, so `application:ensure_all_started(es_xp)` brings up the full stack; commands are dispatched through `es_kernel:dispatch/1`.
+Start the Erlang [shell](https://www.erlang.org/docs/29/man/shell.html) and run the following commands to play with the `es_xp` example application. Start ETS before the host, then dispatch commands through `es_kernel:dispatch/1`.
 
 <!-- DEMO-START -->
 
@@ -61,9 +61,7 @@ Start the Erlang [shell](https://www.erlang.org/docs/29/man/shell.html) and run 
 %%     rebar3 shell < apps/es_xp/examples/demo_bank.script
 %%
 %% This script configures es_kernel to use the in-memory ETS backend for
-%% both events and snapshots, then starts the es_xp application. es_xp
-%% depends on es_store_ets and es_kernel, so `application:ensure_all_started/1`
-%% brings up the full stack automatically.
+%% both events and snapshots, then starts the store before the host.
 
 %% Explicitly set the store backends (override defaults if needed)
 application:load(es_kernel),
@@ -71,7 +69,7 @@ application:set_env(es_kernel, event_store, es_store_ets),
 application:set_env(es_kernel, snapshot_store, es_store_ets),
 
 io:format("~n[1] starting es_xp application (and dependencies)~n", []),
-{ok, Started} = application:ensure_all_started(es_xp),
+{ok, Started} = application:ensure_all_started([es_store_ets, es_xp]),
 io:format(" -> ~p~n", [Started]),
 
 AccountId = <<"123">>,
@@ -116,8 +114,8 @@ This project is structured around the core principles of Event Sourcing:
 
 ### Kernel application & supervision
 
-- `es_kernel` ships as an OTP application. Start it with `application:ensure_all_started(es_kernel)` after configuring `event_store` and `snapshot_store` (defaults to `es_store_ets`).
-- Start the configured store backends first (e.g., `es_store_ets:start/0`) so tables/processes exist before aggregates boot. The `es_xp` example app handles this by depending on `es_store_ets` and `es_kernel` and starting them via `application:ensure_all_started(es_xp)`.
+- `es_contract` is an OTP-only library. Native domains, store adapters and runtimes can use its types, constructors and behaviours without `es_kernel`. The runtime descriptor type is `es_contract_domain:descriptor()`. Projection behaviours stay in `es_projection`.
+- Starting a store or runtime does not start `es_kernel`. Configure `event_store` and `snapshot_store` (both default to `es_store_ets`), then start the selected stores and kernel, e.g. `application:ensure_all_started([es_store_ets, es_kernel])`. The `es_xp` host ensures both configured stores are running before starting its projection and HTTP listener.
 - The top-level supervisor (`es_kernel_sup`) starts:
   - `es_kernel_aggregate_sup`: a dynamic supervisor that spawns `es_kernel_aggregate` processes on demand.
   - `es_kernel_mgr_aggregate`: a registered singleton that routes commands to aggregates and keeps track of live PIDs.
@@ -461,14 +459,14 @@ domain code remain necessary for rehydration, even when a snapshot exists.
 
 #### WASM domains
 
-The optional `es_runtime_wasm` library application depends on `es_kernel` and
+The optional `es_runtime_wasm` library application depends on `es_contract` and
 [erlang_wasm](https://github.com/benoitc/erlang_wasm). It owns the QuickJS adapter,
 JSON/WASI protocol and sandbox; there is no dependency in the opposite direction.
 
 A QuickJS domain receives its module path from deployment configuration:
 
 ```erlang
-{ok, _} = application:ensure_all_started(es_runtime_wasm),
+{ok, _} = application:ensure_all_started([es_store_ets, es_runtime_wasm, es_kernel]),
 {ok, QjsModule} = application:get_env(es_xp, qjs_module),
 es_kernel_registry:register(
     promotion_campaign,

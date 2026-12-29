@@ -8,20 +8,14 @@ http_api_test_() ->
 start() ->
     ok = application:load(es_xp),
     ok = application:set_env(es_xp, http_port, 0),
-    {ok, _} = application:ensure_all_started(inets),
-    {ok, _} = application:ensure_all_started(es_xp),
-    ranch:get_port(es_xp_http_listener).
+    {ok, Started} = application:ensure_all_started([inets, es_store_ets, es_xp]),
+    {ranch:get_port(es_xp_http_listener), Started}.
 
-stop(_Port) ->
-    _ = application:stop(inets),
-    _ = application:stop(es_xp),
-    _ = application:stop(es_projection),
-    _ = application:stop(es_kernel),
-    _ = application:stop(es_store_ets),
-    _ = application:stop(cowboy),
+stop({_Port, Started}) ->
+    lists:foreach(fun application:stop/1, lists:reverse(Started)),
     ok = application:unset_env(es_xp, http_port).
 
-http_api(Port) ->
+http_api({Port, _Started}) ->
     [
         ?_assertEqual({200, #{<<"status">> => <<"ok">>}}, get(Port, "/healthz")),
         %% Before any event is projected, the view has no position yet.

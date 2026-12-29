@@ -2,7 +2,7 @@
     {description, "Projection runtime for event sourcing implementation in Erlang"},
     {vsn, "0.1.0"},
     {registered, [es_projection_root_sup, es_projection_sup, es_projection_mgr, es_projection_pg]},
-    {applications, [kernel, stdlib, es_kernel]},
+    {applications, [kernel, stdlib, es_contract, es_kernel]},
     {mod, {es_projection_app, []}},
     {modules, [
         es_contract_projection,

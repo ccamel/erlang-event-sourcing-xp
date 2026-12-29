@@ -35,8 +35,8 @@ stop_is_idempotent() ->
 
 rebuild_stream_heads() ->
     Stream = {user, <<"rebuild">>},
-    First = es_kernel_store:new_event(Stream, user, created, 1, 0, #{}),
-    Second = es_kernel_store:new_event(Stream, user, updated, 2, 0, #{}),
+    First = es_contract_event:new(user, created, Stream, 1, #{timestamp => 0}, #{}),
+    Second = es_contract_event:new(user, updated, Stream, 2, #{timestamp => 0}, #{}),
     ok = es_store_ets:start(),
     ?assertEqual({ok, 1}, es_store_ets:append(Stream, 0, [First])),
     true = ets:delete(?STREAM_SEQUENCE_TABLE),

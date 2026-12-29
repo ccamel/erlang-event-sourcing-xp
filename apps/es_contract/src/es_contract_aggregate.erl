@@ -2,8 +2,8 @@
 -moduledoc """
 Defines the aggregate behaviour for event-sourced domain modules.
 
-Modules implementing this behaviour provide the pure domain logic consumed by
-`es_kernel_aggregate` to handle commands and rebuild state from events.
+Modules implementing this behaviour provide the pure domain logic to handle
+commands and rebuild state from events.
 
 Implementers are responsible for:
 

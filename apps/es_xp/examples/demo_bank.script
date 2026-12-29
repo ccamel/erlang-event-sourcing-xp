@@ -4,9 +4,7 @@
 %%     rebar3 shell < apps/es_xp/examples/demo_bank.script
 %%
 %% This script configures es_kernel to use the in-memory ETS backend for
-%% both events and snapshots, then starts the es_xp application. es_xp
-%% depends on es_store_ets and es_kernel, so `application:ensure_all_started/1`
-%% brings up the full stack automatically.
+%% both events and snapshots, then starts the store before the host.
 
 %% Explicitly set the store backends (override defaults if needed)
 application:load(es_kernel),
@@ -14,7 +12,7 @@ application:set_env(es_kernel, event_store, es_store_ets),
 application:set_env(es_kernel, snapshot_store, es_store_ets),
 
 io:format("~n[1] starting es_xp application (and dependencies)~n", []),
-{ok, Started} = application:ensure_all_started(es_xp),
+{ok, Started} = application:ensure_all_started([es_store_ets, es_xp]),
 io:format(" -> ~p~n", [Started]),
 
 AccountId = <<"123">>,

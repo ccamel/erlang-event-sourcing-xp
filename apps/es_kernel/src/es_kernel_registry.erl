@@ -12,12 +12,6 @@ happen during application startup and are then treated as immutable.
 
 -export([register/2, lookup/1]).
 
--export_type([domain/0]).
-
--type domain() ::
-    #{runtime := erlang, module := module()}
-    | #{runtime := module(), term() => term()}.
-
 -doc """
 Register a domain implementation for an aggregate type.
 
@@ -32,7 +26,7 @@ fields are interpreted and validated by the runtime, not by the registry.
 """.
 -spec register(AggregateType, Domain) -> ok when
     AggregateType :: es_contract_event:aggregate_type(),
-    Domain :: domain().
+    Domain :: es_contract_domain:descriptor().
 register(AggregateType, Domain) ->
     case lookup(AggregateType) of
         {error, not_found} ->
@@ -48,7 +42,7 @@ register(AggregateType, Domain) ->
 -doc "Look up the domain implementation registered for an aggregate type.".
 -spec lookup(AggregateType) -> {ok, Domain} | {error, not_found} when
     AggregateType :: es_contract_event:aggregate_type(),
-    Domain :: domain().
+    Domain :: es_contract_domain:descriptor().
 lookup(AggregateType) ->
     case persistent_term:get({?MODULE, type_to_domain, AggregateType}, undefined) of
         undefined -> {error, not_found};

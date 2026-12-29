@@ -7,8 +7,7 @@
         kernel,
         stdlib,
         cowboy,
-        es_store_ets,
-        es_store_postgres,
+        es_contract,
         es_kernel,
         es_projection
     ]},

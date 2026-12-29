@@ -768,7 +768,7 @@ file_legacy_log_migration() ->
     ?assertEqual({ok, [First]}, file:consult(Path)).
 
 file_store_application_lifecycle() ->
-    {ok, Started} = application:ensure_all_started(es_kernel),
+    {ok, Started} = application:ensure_all_started(es_contract),
     try
         ?assertEqual(ok, application:start(es_store_file)),
         ?assert(is_pid(whereis(es_store_file_sup))),
@@ -782,7 +782,7 @@ file_store_application_rejects_invalid_root() ->
     InvalidRoot = filename:join(Root, "not_a_directory"),
     ok = filelib:ensure_dir(InvalidRoot),
     ok = file:write_file(InvalidRoot, <<>>),
-    {ok, Started} = application:ensure_all_started(es_kernel),
+    {ok, Started} = application:ensure_all_started(es_contract),
     ok = application:set_env(es_store_file, root_dir, InvalidRoot),
     try
         ?assertMatch({error, _}, application:start(es_store_file))

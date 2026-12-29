@@ -22,7 +22,7 @@
 
 -record(state, {
     aggregate_type :: es_contract_event:aggregate_type(),
-    domain :: es_kernel_registry:domain(),
+    domain :: es_contract_domain:descriptor(),
     store :: es_kernel_store:store_context(),
     aggregate_id :: es_contract_command:aggregate_id(),
     state :: aggregate_state(),
@@ -151,7 +151,7 @@ init({AggregateType, AggId, StoreContext, Opts}) ->
 
 -doc "Load the starting domain state and its sequence before replay.".
 -spec load_state(Domain, StoreContext, StreamId) -> {State, Sequence} when
-    Domain :: es_kernel_registry:domain(),
+    Domain :: es_contract_domain:descriptor(),
     StoreContext :: es_kernel_store:store_context(),
     StreamId :: es_contract_event:stream_id(),
     State :: aggregate_state(),
@@ -359,7 +359,7 @@ check_rejected_command(
 -spec persist_events(
     PayloadEvents :: [es_contract_event:payload()],
     {
-        Domain :: es_kernel_registry:domain(),
+        Domain :: es_contract_domain:descriptor(),
         StoreContext :: es_kernel_store:store_context(),
         StreamId :: es_contract_event:stream_id(),
         Sequence0 :: es_contract_event:sequence(),
