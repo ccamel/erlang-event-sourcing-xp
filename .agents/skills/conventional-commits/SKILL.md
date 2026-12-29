@@ -66,4 +66,4 @@ Use both `!` after the scope and a `BREAKING CHANGE:` footer explaining the inco
 
 Semantic-release treats `feat` as minor and `fix`/`perf` as patch; breaking changes are major. Its additional release rules are in `.releaserc.yml`: notably `refactor`, `style`, `ci`, `chore`, and `docs` produce patches, as do `build(deps)` and `build(deps-dev)`. Do not disguise a change's type to influence the release.
 
-Before committing, check proposed messages against the configuration. `rebar3 commitlint` checks the latest commit; commitlint can also validate a message from standard input with `npx --yes --package @commitlint/cli@19.8.1 commitlint`.
+Before committing, check proposed messages against the configuration. `just lint-commits` checks the latest commit; commitlint can also validate a message from standard input with `npx --yes --package @commitlint/cli@19.8.1 commitlint`.

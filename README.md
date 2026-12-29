@@ -734,7 +734,10 @@ just test
 ## Lint
 
 ```sh
-just check
+just lint          # Erlang and the latest commit message
+just lint-erlang   # Erlang only
+just lint-commits  # latest commit message only
+just check         # lint, Dialyzer, format checking, and EUnit tests
 ```
 
-`check` runs linting, Dialyzer, format checking, and EUnit tests.
+Commit linting requires Node.js and npm; `npx` downloads commitlint on first use.

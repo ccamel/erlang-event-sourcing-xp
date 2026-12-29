@@ -34,9 +34,16 @@ fmt:
 fmt-check:
     rebar3 fmt --check
 
+# Run all lint checks.
+lint: lint-erlang lint-commits
+
 # Run Erlang linting.
-lint:
+lint-erlang:
     rebar3 lint
+
+# Check the latest commit message.
+lint-commits:
+    npx --yes --package @commitlint/cli@19.8.1 commitlint --last --verbose
 
 # Run Dialyzer type analysis.
 dialyzer:
@@ -46,5 +53,5 @@ dialyzer:
 docs:
     rebar3 ex_doc
 
-# Run local Erlang verification.
+# Run local verification.
 check: lint dialyzer fmt-check test
