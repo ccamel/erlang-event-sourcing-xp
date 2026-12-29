@@ -1,6 +1,10 @@
 -module(es_store_ets).
 -moduledoc """
 The ETS-based implementation of the event store.
+Stores historical envelopes as native Erlang terms in a volatile `set`.
+Exact key equality distinguishes stream IDs such as `1` and `1.0`.
+An existing `ordered_set` journal is incompatible; stop the host and use
+fresh tables rather than reusing a legacy journal.
 """.
 
 -behaviour(es_contract_event_store).
@@ -20,15 +24,15 @@ The ETS-based implementation of the event store.
     event/0, stream_id/0, sequence/0, timestamp/0, snapshot/0, snapshot_data/0
 ]).
 
--type stream_id() :: es_contract_event:stream_id().
--type sequence() :: es_contract_event:sequence().
+-type stream_id() :: es_contract_stream:id().
+-type sequence() :: es_contract_stream:sequence().
 -type timestamp() :: non_neg_integer().
--type event() :: es_contract_event:t().
+-type event() :: es_contract_event_envelope:t().
 -type snapshot() :: es_contract_snapshot:t().
 -type snapshot_data() :: es_contract_snapshot:state().
 
 -record(event_record, {
-    key :: es_contract_event:key(),
+    key :: es_contract_event_envelope:key(),
     stream_id :: stream_id(),
     sequence :: sequence(),
     position :: es_contract_event_store:position(),
@@ -37,7 +41,7 @@ The ETS-based implementation of the event store.
 
 -record(snapshot_record, {
     stream_id :: stream_id(),
-    sequence :: sequence(),
+    sequence :: es_contract_snapshot:sequence(),
     timestamp :: non_neg_integer(),
     snapshot :: snapshot()
 }).
@@ -53,7 +57,15 @@ start() ->
     SnapshotTable = snapshot_table_name(),
     PositionCounterTable = position_counter_table_name(),
     StreamSequenceTable = stream_sequence_table_name(),
-    _ = ensure_table(EventTable, [ordered_set, named_table, public, {keypos, #event_record.key}]),
+    case {ets:info(EventTable, type), ets:info(EventTable, keypos)} of
+        {undefined, undefined} ->
+            EventTable = ets:new(EventTable, [set, named_table, public, {keypos, #event_record.key}]),
+            ok;
+        {set, #event_record.key} ->
+            ok;
+        _ ->
+            error({incompatible_journal, EventTable})
+    end,
     _ = ensure_table(
         SnapshotTable, [set, named_table, public, {keypos, #snapshot_record.stream_id}]
     ),
@@ -63,9 +75,9 @@ start() ->
         false ->
             ok
     end,
-    case ensure_table(StreamSequenceTable, [set, named_table, public]) of
-        true -> rebuild_stream_sequences(EventTable, StreamSequenceTable);
-        false -> ok
+    case ets:info(StreamSequenceTable, type) of
+        undefined -> rebuild_stream_sequences(EventTable, StreamSequenceTable);
+        _ -> ok
     end.
 
 -spec stop() -> ok.
@@ -80,9 +92,9 @@ stop() ->
     {ok, NewSequence} | {error, Reason}
 when
     StreamId :: stream_id(),
-    ExpectedSequence :: sequence(),
+    ExpectedSequence :: es_contract_aggregate:revision(),
     Events :: [event()],
-    NewSequence :: sequence(),
+    NewSequence :: es_contract_aggregate:revision(),
     Reason :: term().
 append(StreamId, ExpectedSequence, Events) ->
     case es_contract_event_store:validate_append(StreamId, ExpectedSequence, Events) of
@@ -150,39 +162,35 @@ stream_sequence(StreamId) ->
     AccIn :: term(),
     AccOut :: term(),
     Reason :: term().
-fold(StreamId, FoldFun, InitialAcc, Range) when
-    is_function(FoldFun, 3)
-->
-    try
-        From = es_contract_range:lower_bound(Range),
-        To = es_contract_range:upper_bound(Range),
-
-        Pattern = {event_record, '_', StreamId, '$1', '_', '$2'},
-        Guard = [{'>=', '$1', From}, {'<', '$1', To}],
-        MatchSpec = [{Pattern, Guard, [{{'$1', '$2'}}]}],
-        ResultPairs = ets:select(event_table_name(), MatchSpec),
-        SortedPairs = lists:sort(ResultPairs),
-        Result = lists:foldl(
-            fun({Seq, Event}, Acc) ->
-                FoldFun(es_contract_event:from_storage(Event), Seq, Acc)
-            end,
-            InitialAcc,
-            SortedPairs
-        ),
-        {ok, Result}
-    catch
-        Class:Reason:Stacktrace ->
-            {error, {Class, Reason, Stacktrace}}
-    end.
+fold(StreamId, FoldFun, InitialAcc, Range) when is_function(FoldFun, 3) ->
+    Pattern = {event_record, '_', '$1', '$2', '_', '_'},
+    Guards = [
+        {'=:=', '$1', {const, StreamId}},
+        {'>=', '$2', es_contract_range:lower_bound(Range)},
+        {'<', '$2', es_contract_range:upper_bound(Range)}
+    ],
+    fold_selected([{Pattern, Guards, ['$_']}], #event_record.sequence, FoldFun, InitialAcc).
 
 event_to_record(Event, Position) ->
+    {StreamId, Sequence} = Key = es_contract_event_envelope:key(Event),
     #event_record{
-        key = es_contract_event:key(Event),
-        stream_id = maps:get(stream_id, Event),
-        sequence = maps:get(sequence, Event),
+        key = Key,
+        stream_id = StreamId,
+        sequence = Sequence,
         position = Position,
         event = Event
     }.
+
+validate_record(#event_record{
+    key = {StreamId, Sequence},
+    stream_id = StreamId,
+    sequence = Sequence,
+    position = Position,
+    event = #{headers := #{stream_id := StreamId, sequence := Sequence}} = Event
+}) when is_integer(Position), Position >= 0 ->
+    es_contract_event_envelope:validate(Event);
+validate_record(_) ->
+    {error, invalid_event_record}.
 
 ensure_table(Table, Options) ->
     case ets:info(Table) of
@@ -194,19 +202,22 @@ ensure_table(Table, Options) ->
     end.
 
 rebuild_stream_sequences(EventTable, StreamSequenceTable) ->
-    ets:foldl(
-        fun(#event_record{stream_id = StreamId, sequence = Sequence}, ok) ->
-            case ets:lookup(StreamSequenceTable, StreamId) of
-                [{StreamId, Current}] when Current >= Sequence ->
-                    ok;
-                _ ->
-                    true = ets:insert(StreamSequenceTable, {StreamId, Sequence}),
-                    ok
-            end
-        end,
-        ok,
-        EventTable
-    ).
+    Heads = ets:foldl(fun collect_sequence/2, #{}, EventTable),
+    _ = ets:new(StreamSequenceTable, [set, named_table, public]),
+    true = ets:insert(StreamSequenceTable, maps:to_list(Heads)),
+    ok.
+
+collect_sequence(Record, Heads) ->
+    case validate_record(Record) of
+        ok ->
+            #event_record{stream_id = StreamId, sequence = Sequence} = Record,
+            case Heads of
+                #{StreamId := Current} when Current >= Sequence -> Heads;
+                _ -> Heads#{StreamId => Sequence}
+            end;
+        {error, Reason} ->
+            error({corrupted_event, Reason})
+    end.
 
 delete_table(Table) ->
     case ets:info(Table) of
@@ -256,25 +267,30 @@ load_latest(StreamId) ->
     AccOut :: term(),
     Reason :: term().
 fold_all(FoldFun, InitialAcc, Range) when is_function(FoldFun, 3) ->
-    try
-        From = es_contract_range:lower_bound(Range),
-        To = es_contract_range:upper_bound(Range),
-        Pattern = {event_record, '_', '_', '_', '$1', '$2'},
-        Guard = [{'>=', '$1', From}, {'<', '$1', To}],
-        MatchSpec = [{Pattern, Guard, [{{'$1', '$2'}}]}],
-        Results = ets:select(event_table_name(), MatchSpec),
-        Sorted = lists:sort(Results),
-        Result = lists:foldl(
-            fun({Position, Event}, Acc) ->
-                FoldFun(es_contract_event:from_storage(Event), Position, Acc)
-            end,
-            InitialAcc,
-            Sorted
-        ),
-        {ok, Result}
+    Pattern = {event_record, '_', '_', '_', '$1', '_'},
+    Guards = [
+        {'>=', '$1', es_contract_range:lower_bound(Range)},
+        {'<', '$1', es_contract_range:upper_bound(Range)}
+    ],
+    fold_selected([{Pattern, Guards, ['$_']}], #event_record.position, FoldFun, InitialAcc).
+
+fold_selected(MatchSpec, Column, FoldFun, InitialAcc) ->
+    try ets:select(event_table_name(), MatchSpec) of
+        Records -> fold_records(lists:keysort(Column, Records), Column, FoldFun, InitialAcc)
     catch
-        Class:Reason:Stacktrace ->
-            {error, {Class, Reason, Stacktrace}}
+        error:badarg:Stacktrace ->
+            {error, {error, badarg, Stacktrace}}
+    end.
+
+fold_records([], _Column, _FoldFun, Acc) ->
+    {ok, Acc};
+fold_records([Record | Rest], Column, FoldFun, Acc) ->
+    case validate_record(Record) of
+        ok ->
+            Next = FoldFun(Record#event_record.event, element(Column, Record), Acc),
+            fold_records(Rest, Column, FoldFun, Next);
+        {error, Reason} ->
+            {error, {corrupted_event, Reason}}
     end.
 
 -spec event_table_name() -> atom().

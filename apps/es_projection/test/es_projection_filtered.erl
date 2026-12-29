@@ -10,10 +10,13 @@ init() ->
 name() ->
     filtered_projection.
 
-event_filter(#{aggregate_type := user}) ->
+event_filter(#{headers := #{stream_id := {projection_user, _}}}) ->
     true;
 event_filter(_) ->
     false.
 
-handle_event(#{type := Type}, Position, State) ->
+handle_event(#{metadata := #{observer := Observer}} = Envelope, Position, State) ->
+    Observer ! {delivered, Envelope, Position},
+    {ok, State};
+handle_event(#{data := #{type := Type}}, Position, State) ->
     {ok, State ++ [{Type, Position}]}.

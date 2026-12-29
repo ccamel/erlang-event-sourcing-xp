@@ -4,7 +4,7 @@ Kernel API for event and snapshot storage.
 
 This module provides:
 - The `store_context()` type identifying the backend modules
-- Event and snapshot constructors
+- Snapshot construction
 - Storage operations delegated to the backends
 
 A `store_context()` tuple `{EventStore, SnapshotStore}` identifies the backend modules.
@@ -21,8 +21,7 @@ Both may be the same module if it implements both event and snapshot storage.
     retrieve_events/3,
     store/2,
     load_latest/2,
-    new_snapshot/5,
-    new_event/6
+    new_snapshot/5
 ]).
 
 -export_type([store_context/0]).
@@ -39,10 +38,10 @@ Conflicts return `{error, {wrong_expected_sequence, Expected, Actual}}`.
     {ok, NewSequence} | {error, Reason}
 when
     StoreContext :: store_context(),
-    StreamId :: es_contract_event:stream_id(),
-    ExpectedSequence :: es_contract_event:sequence(),
-    Events :: [es_contract_event:t()],
-    NewSequence :: es_contract_event:sequence(),
+    StreamId :: es_contract_stream:id(),
+    ExpectedSequence :: es_contract_aggregate:revision(),
+    Events :: [es_contract_event_envelope:t()],
+    NewSequence :: es_contract_aggregate:revision(),
     Reason :: term().
 append({EventModule, _} = StoreContext, StreamId, ExpectedSequence, Events) ->
     case es_contract_event_store:validate_append(StreamId, ExpectedSequence, Events) of
@@ -79,11 +78,11 @@ retrieves events within the specified range and applies the fold function in seq
 """.
 -spec fold(StoreContext, StreamId, Fun, Acc0, Range) -> {ok, Acc1} | {error, Reason} when
     StoreContext :: store_context(),
-    StreamId :: es_contract_event:stream_id(),
+    StreamId :: es_contract_stream:id(),
     Fun :: fun(
         (
-            Event :: es_contract_event:t(),
-            Sequence :: es_contract_event:sequence(),
+            Event :: es_contract_event_envelope:t(),
+            Sequence :: es_contract_stream:sequence(),
             AccIn
         ) -> AccOut
     ),
@@ -106,7 +105,7 @@ fold function.
     StoreContext :: store_context(),
     Fun :: fun(
         (
-            Event :: es_contract_event:t(),
+            Event :: es_contract_event_envelope:t(),
             Position :: es_contract_event_store:position(),
             AccIn
         ) -> AccOut
@@ -123,7 +122,7 @@ fold_all({EventModule, _}, Fun, Range) ->
     StoreContext :: store_context(),
     Fun :: fun(
         (
-            Event :: es_contract_event:t(),
+            Event :: es_contract_event_envelope:t(),
             Position :: es_contract_event_store:position(),
             AccIn
         ) -> AccOut
@@ -144,9 +143,9 @@ This is a convenience wrapper around fold/5 that collects all events into a list
 """.
 -spec retrieve_events(StoreContext, StreamId, Range) -> Result when
     StoreContext :: store_context(),
-    StreamId :: es_contract_event:stream_id(),
+    StreamId :: es_contract_stream:id(),
     Range :: es_contract_range:range(),
-    Result :: [es_contract_event:t()].
+    Result :: [es_contract_event_envelope:t()].
 retrieve_events(StoreContext, StreamId, Range) ->
     case
         fold(
@@ -162,23 +161,6 @@ retrieve_events(StoreContext, StreamId, Range) ->
     end.
 
 -doc """
-Create an event for a direct append without an originating command.
-""".
--spec new_event(
-    StreamId :: es_contract_event:stream_id(),
-    AggregateType :: es_contract_event:aggregate_type(),
-    Type :: es_contract_event:type(),
-    Sequence :: es_contract_event:sequence(),
-    Timestamp :: non_neg_integer(),
-    Payload :: es_contract_event:payload()
-) ->
-    es_contract_event:t().
-new_event(StreamId, AggregateType, Type, Sequence, Timestamp, Payload) ->
-    es_contract_event:new(
-        AggregateType, Type, StreamId, Sequence, #{timestamp => Timestamp}, Payload
-    ).
-
--doc """
 Create a snapshot map.
 
 - AggregateType is the aggregate type identifier.
@@ -190,9 +172,9 @@ Create a snapshot map.
 The timestamp is stored inside the snapshot metadata under the `timestamp` key.
 """.
 -spec new_snapshot(AggregateType, StreamId, Sequence, Timestamp, State) -> Snapshot when
-    AggregateType :: es_contract_event:aggregate_type(),
-    StreamId :: es_contract_event:stream_id(),
-    Sequence :: es_contract_event:sequence(),
+    AggregateType :: es_contract_aggregate:type(),
+    StreamId :: es_contract_stream:id(),
+    Sequence :: es_contract_aggregate:revision(),
     Timestamp :: non_neg_integer(),
     State :: es_contract_snapshot:state(),
     Snapshot :: es_contract_snapshot:t().
@@ -224,7 +206,7 @@ restores domain state from the snapshot and only applies subsequent events.
 """.
 -spec load_latest(StoreContext, StreamId) -> {ok, Snapshot} | {error, not_found} when
     StoreContext :: store_context(),
-    StreamId :: es_contract_event:stream_id(),
+    StreamId :: es_contract_stream:id(),
     Snapshot :: es_contract_snapshot:t().
 load_latest({_, SnapshotModule}, StreamId) ->
     SnapshotModule:load_latest(StreamId).

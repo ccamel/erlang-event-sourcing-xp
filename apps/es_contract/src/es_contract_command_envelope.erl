@@ -63,7 +63,7 @@ validate(#{headers := Headers, metadata := Metadata, data := Data} = Envelope) w
 ->
     maybe
         ok ?= validate_headers(Headers),
-        ok ?= validate_metadata(Metadata),
+        ok ?= es_contract_envelope:validate_metadata(Metadata),
         es_contract_message:validate(Data)
     end;
 validate(_) ->
@@ -83,15 +83,3 @@ validate_headers(_) ->
 
 validate_revision(N) when is_integer(N), N >= 0 -> ok;
 validate_revision(_) -> {error, invalid_expected_revision}.
-
-validate_metadata(Metadata) when is_map(Metadata) ->
-    maps:fold(
-        fun
-            (Key, _, Acc) when is_atom(Key); is_binary(Key) -> Acc;
-            (_, _, _) -> {error, invalid_metadata_key}
-        end,
-        ok,
-        Metadata
-    );
-validate_metadata(_) ->
-    {error, invalid_metadata}.

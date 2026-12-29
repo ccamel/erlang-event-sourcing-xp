@@ -10,7 +10,7 @@ init() ->
 name() ->
     failing_projection.
 
-handle_event(#{type := fail}, _Position, _State) ->
+handle_event(#{data := #{type := fail}}, _Position, _State) ->
     {error, boom};
-handle_event(#{type := Type}, Position, State) ->
+handle_event(#{data := #{type := Type}}, Position, State) ->
     {ok, State ++ [{Type, Position}]}.

@@ -4,102 +4,172 @@ Runs one JSON request through a QuickJS WebAssembly command.
 
 Each invocation gets a fresh WASM instance, a private read-only directory, no
 network, deterministic random input, bounded memory, and a killable process.
+
+`main(input)` returns `{"state": ...}` for `init` and `apply`, and either
+`{"accepted": [...]}` or `{"rejected": ...}` for `decide`. Commands and events
+use `type`, `schema_version` and `payload`. Type names are strings; emitted
+types stay binaries. Values use UTF-8 binaries for strings and object keys,
+lists, booleans, `null`, JavaScript safe integers and nonintegral floats.
 """.
 
 -behaviour(es_contract_domain).
 
--export([init/1, handle_command/3, apply_event/3, event_type/2, invoke/2]).
+-export([init/1, handle_command/3, apply_event/3, invoke/2]).
 
 -define(DEFAULT_TIMEOUT, 5000).
 -define(DEFAULT_LIMITS, #{fuel => infinity, max_memory_pages => 4096}).
+-define(IS_JSON_NUMBER(N),
+    ((is_integer(N) andalso abs(N) =< 9_007_199_254_740_991) orelse
+        (is_float(N) andalso trunc(N) /= N))
+).
 
--spec init(es_contract_domain:descriptor()) -> es_contract_aggregate:aggregate_state().
+-spec init(es_contract_domain:descriptor()) ->
+    es_contract_domain:result(es_contract_aggregate:state()).
 init(Domain) ->
-    case invoke(Domain, #{<<"op">> => <<"init">>}) of
-        {ok, #{<<"state">> := State}} -> State;
-        {ok, Result} -> error({invalid_domain_result, Result});
-        {error, Reason} -> error({domain_init_failed, Reason})
-    end.
+    state_request(Domain, #{<<"op">> => <<"init">>}).
 
 -spec handle_command(
     es_contract_domain:descriptor(),
     es_contract_command:t(),
-    es_contract_aggregate:aggregate_state()
-) -> {ok, [es_contract_event:payload()]} | {error, term()}.
+    es_contract_aggregate:state()
+) -> es_contract_domain:result(es_contract_aggregate:decision()).
 handle_command(Domain, Command, State) ->
     Input = #{
         <<"op">> => <<"decide">>,
-        <<"command">> => Command,
+        <<"command">> => message(Command),
         <<"state">> => State
     },
-    case invoke(Domain, Input) of
-        {ok, #{<<"events">> := Events}} when is_list(Events) ->
-            validate_events(Events);
-        {ok, #{<<"error">> := Reason}} ->
-            {error, Reason};
-        {ok, Result} ->
-            {error, {invalid_domain_result, Result}};
-        {error, Reason} ->
-            {error, {domain_execution_failed, Reason}}
+    maybe
+        {ok, Result} ?= invoke(Domain, Input),
+        decision(Result)
     end.
 
 -spec apply_event(
     es_contract_domain:descriptor(),
-    es_contract_event:payload(),
-    es_contract_aggregate:aggregate_state()
-) -> es_contract_aggregate:aggregate_state().
+    es_contract_event:t(),
+    es_contract_aggregate:state()
+) -> es_contract_domain:result(es_contract_aggregate:state()).
 apply_event(Domain, Event, State) ->
-    Input = #{<<"op">> => <<"apply">>, <<"event">> => Event, <<"state">> => State},
+    state_request(Domain, #{
+        <<"op">> => <<"apply">>,
+        <<"event">> => message(Event),
+        <<"state">> => State
+    }).
+
+message(#{type := Type, schema_version := Version, payload := Payload} = Message) when
+    map_size(Message) =:= 3
+->
+    Name =
+        case is_atom(Type) of
+            true -> atom_to_binary(Type);
+            false -> Type
+        end,
+    #{<<"type">> => Name, <<"schema_version">> => Version, <<"payload">> => Payload}.
+
+state_request(Domain, Input) ->
     case invoke(Domain, Input) of
-        {ok, #{<<"state">> := NewState}} -> NewState;
-        {ok, Result} -> error({invalid_domain_result, Result});
-        {error, Reason} -> error({domain_apply_failed, Reason})
+        {ok, #{<<"state">> := State} = Result} when map_size(Result) =:= 1 ->
+            {ok, State};
+        {ok, Result} ->
+            {error, {invalid_result, {invalid_state, Result}}};
+        {error, _} = Error ->
+            Error
     end.
 
--spec event_type(es_contract_domain:descriptor(), es_contract_event:payload()) ->
-    es_contract_event:type().
-event_type(_Domain, #{<<"type">> := Type}) when is_binary(Type), byte_size(Type) > 0 ->
-    Type;
-event_type(_Domain, Event) ->
-    error({invalid_domain_event, Event}).
+decision(#{<<"accepted">> := Events} = Result) when map_size(Result) =:= 1, is_list(Events) ->
+    events(Events, []);
+decision(#{<<"rejected">> := Reason} = Result) when map_size(Result) =:= 1 ->
+    {ok, {rejected, Reason}};
+decision(Result) ->
+    {error, {invalid_result, {invalid_decision, Result}}}.
 
-validate_events(Events) ->
-    case
-        lists:all(
-            fun
-                (#{<<"type">> := Type}) when is_binary(Type), byte_size(Type) > 0 -> true;
-                (_) -> false
-            end,
-            Events
-        )
-    of
-        true -> {ok, Events};
-        false -> {error, {invalid_domain_events, Events}}
-    end.
+events([], Acc) ->
+    {ok, {accepted, lists:reverse(Acc)}};
+events(
+    [
+        #{<<"type">> := Type, <<"schema_version">> := Version, <<"payload">> := Payload} = Event
+        | Rest
+    ],
+    Acc
+) when
+    map_size(Event) =:= 3, is_binary(Type), is_integer(Version), Version > 0
+->
+    events(Rest, [es_contract_event:new(Type, Version, Payload) | Acc]);
+events([Invalid | _], _) ->
+    {error, {invalid_result, {invalid_event, Invalid}}}.
 
--spec invoke(es_contract_domain:descriptor(), map()) -> {ok, term()} | {error, term()}.
+-spec invoke(es_contract_domain:descriptor(), map()) -> es_contract_domain:result(term()).
 invoke(#{module := ModulePath, source := SourcePath} = Domain, Input) ->
-    Timeout = maps:get(timeout, Domain, ?DEFAULT_TIMEOUT),
-    Limits = maps:merge(?DEFAULT_LIMITS, maps:get(limits, Domain, #{})),
-    case {wasm:load_file(ModulePath), file:read_file(SourcePath)} of
-        {{ok, Module}, {ok, Source}} ->
-            Script = script(Source, Input),
-            run(Module, Script, Timeout, Limits);
-        {{error, Reason}, _} ->
-            {error, {module_load_failed, Reason}};
-        {_, {error, Reason}} ->
-            {error, {source_read_failed, Reason}}
+    maybe
+        {ok, InputJson} ?= encode_input(Input),
+        {ok, Module} ?= load_module(ModulePath),
+        case file:read_file(SourcePath) of
+            {ok, Source} ->
+                Timeout = maps:get(timeout, Domain, ?DEFAULT_TIMEOUT),
+                Limits = maps:merge(?DEFAULT_LIMITS, maps:get(limits, Domain, #{})),
+                run(Module, script(Source, InputJson), Timeout, Limits);
+            {error, Reason} ->
+                {error, {execution_failed, {source_read_failed, Reason}}}
+        end
     end.
 
-script(Source, Input) ->
-    InputJson = iolist_to_binary(json:encode(json_term(Input))),
-    JsonContainer = json:encode(#{<<"input">> => InputJson}),
-    iolist_to_binary([
+load_module(Path) ->
+    case wasm:load_file(Path) of
+        {ok, _} = Ok -> Ok;
+        {error, Reason} -> wasm_failure(module_load_failed, Reason)
+    end.
+
+encode_input(Input) ->
+    try
+        {ok, iolist_to_binary(json:encode(Input, fun encode/2))}
+    catch
+        throw:{unsupported_json_term, _} = Reason -> {error, {execution_failed, Reason}};
+        throw:{unsupported_json_key, _} = Reason -> {error, {execution_failed, Reason}};
+        error:{invalid_byte, _} = Reason -> {error, {execution_failed, Reason}};
+        error:unexpected_end -> {error, {execution_failed, unexpected_end}}
+    end.
+
+encode(Map, Encode) when is_map(Map) ->
+    maps:foreach(
+        fun
+            (Key, _) when is_binary(Key) -> ok;
+            (Key, _) -> throw({unsupported_json_key, Key})
+        end,
+        Map
+    ),
+    json:encode_map(Map, Encode);
+encode(Value, Encode) when
+    is_binary(Value);
+    is_boolean(Value);
+    Value =:= null;
+    ?IS_JSON_NUMBER(Value);
+    is_list(Value), length(Value) >= 0
+->
+    json:encode_value(Value, Encode);
+encode(Value, _) ->
+    throw({unsupported_json_term, Value}).
+
+script(Source, InputJson) ->
+    [
         Source,
-        <<"\nprint(JSON.stringify(main(JSON.parse(">>,
-        JsonContainer,
-        <<".input))));\n">>
-    ]).
+        <<"\n{\nconst result = main(JSON.parse(">>,
+        json:encode_binary(InputJson),
+        <<
+            "));\n"
+            "try {\n"
+            "  print(JSON.stringify(result, function (key, value) {\n"
+            "    const type = typeof value;\n"
+            "    if (value !== this[key] || type === 'undefined' || type === 'function' || type === 'symbol' ||\n"
+            "        (type === 'number' && (!Number.isFinite(value) || Object.is(value, -0))) ||\n"
+            "        (value && type === 'object' && !Array.isArray(value) &&\n"
+            "         Object.getPrototypeOf(value) !== null && Object.getPrototypeOf(value) !== Object.prototype))\n"
+            "      throw new TypeError('unsupported JSON value for ' + key);\n"
+            "    return value;\n"
+            "  }));\n"
+            "} catch (error) { print('invalid result: ' + error); }\n"
+            "}\n"
+        >>
+    ].
 
 run(Module, Script, Timeout, Limits) ->
     Base = application:get_env(
@@ -109,10 +179,14 @@ run(Module, Script, Timeout, Limits) ->
     ),
     Dir = filename:join(Base, integer_to_list(erlang:unique_integer([positive]))),
     ScriptPath = filename:join(Dir, "main.js"),
-    ok = filelib:ensure_dir(ScriptPath),
     try
-        ok = file:write_file(ScriptPath, Script),
-        collect(Module, Dir, Timeout, Limits)
+        maybe
+            ok ?= filelib:ensure_dir(ScriptPath),
+            ok ?= file:write_file(ScriptPath, Script),
+            collect(Module, Dir, Timeout, Limits)
+        else
+            {error, Reason} -> {error, {execution_failed, {scratch_failed, Reason}}}
+        end
     after
         _ = file:del_dir_r(Dir)
     end.
@@ -126,7 +200,7 @@ collect(Module, Dir, Timeout, Limits) ->
             erlang:demonitor(Monitor, [flush]),
             Result;
         {'DOWN', Monitor, process, Pid, Reason} ->
-            {error, {worker_crashed, Reason}}
+            {error, {execution_failed, {worker_crashed, Reason}}}
     after Timeout ->
         Pid ! cancel,
         receive
@@ -154,8 +228,10 @@ guarded_execute(Parent, Ref, Module, Dir, Limits) ->
         case await_worker(Parent, ParentMonitor, Worker) of
             {reply, Result} ->
                 Parent ! {Ref, Result};
+            {crashed, killed} when is_map_key(max_heap_words, Limits) ->
+                Parent ! {Ref, {error, {resource_exhausted, max_heap_words}}};
             {crashed, Reason} ->
-                Parent ! {Ref, {error, {worker_crashed, Reason}}};
+                Parent ! {Ref, {error, {execution_failed, {worker_crashed, Reason}}}};
             cancelled ->
                 ok;
             parent_down ->
@@ -228,7 +304,7 @@ execute(Module, Dir, Limits) ->
     WasmLimits = maps:remove(max_heap_words, Limits),
     case wasm:instantiate(Module, wasi_preview1:imports(Config), WasmLimits) of
         {error, Reason} ->
-            {error, {instantiate_failed, Reason}};
+            wasm_failure(instantiate_failed, Reason);
         {ok, Instance} ->
             try
                 decode_result(wasm:call(Instance, <<"_start">>, [], WasmLimits))
@@ -242,26 +318,57 @@ maybe_limit_heap(#{max_heap_words := Words}) ->
 maybe_limit_heap(_) ->
     ok.
 
+wasm_failure(_, #{class := exhaustion} = Reason) ->
+    {error, {resource_exhausted, Reason}};
+wasm_failure(Stage, Reason) ->
+    {error, {execution_failed, {Stage, Reason}}}.
+
 decode_result(CallResult) ->
     Stdout = drain(stdout, <<>>),
     Stderr = drain(stderr, <<>>),
     case CallResult of
         {ok, _} ->
-            decode_json(Stdout);
+            decode_json(Stdout, Stderr);
         {error, Error} ->
             case wasi_preview1:exit_code(Error) of
-                {ok, 0} -> decode_json(Stdout);
-                {ok, Code} -> {error, {guest_exit, Code, Stderr}};
-                error -> {error, Error}
+                {ok, 0} -> decode_json(Stdout, Stderr);
+                {ok, Code} -> {error, {execution_failed, {guest_exit, Code, Stderr}}};
+                error -> wasm_failure(call_failed, Error)
             end
     end.
 
-decode_json(Output) ->
-    try
-        {ok, json:decode(Output)}
+%% QuickJS can print an uncaught exception on stderr and still exit with 0.
+decode_json(<<>>, Stderr) when Stderr =/= <<>> ->
+    {error, {execution_failed, {guest_exception, Stderr}}};
+decode_json(Output, _) ->
+    %% A guest can also write JSON straight to stdout and exit via WASI.
+    Decoders = #{
+        integer => fun(B) -> json_number(binary_to_integer(B)) end,
+        float => fun(B) -> json_number(binary_to_float(B)) end,
+        object_finish => fun json_object/2
+    },
+    try json:decode(Output, ok, Decoders) of
+        {Result, ok, <<>>} -> {ok, Result};
+        {_, _, _} -> invalid_json(Output)
     catch
-        _:_ -> {error, {invalid_json, Output}}
+        throw:invalid_json -> invalid_json(Output);
+        error:unexpected_end -> invalid_json(Output);
+        error:{invalid_byte, _} -> invalid_json(Output);
+        error:{unexpected_sequence, _} -> invalid_json(Output)
     end.
+
+json_number(Value) when ?IS_JSON_NUMBER(Value) -> Value;
+json_number(_) -> throw(invalid_json).
+
+json_object(Pairs, Acc) ->
+    Map = maps:from_list(Pairs),
+    case map_size(Map) =:= length(Pairs) of
+        true -> {Map, Acc};
+        false -> throw(invalid_json)
+    end.
+
+invalid_json(Output) ->
+    {error, {invalid_result, {invalid_json, Output}}}.
 
 drain(Channel, Acc) ->
     receive
@@ -269,27 +376,3 @@ drain(Channel, Acc) ->
     after 0 ->
         Acc
     end.
-
-json_term(Map) when is_map(Map) ->
-    maps:from_list([{json_key(Key), json_term(Value)} || {Key, Value} <- maps:to_list(Map)]);
-json_term(List) when is_list(List) ->
-    [json_term(Value) || Value <- List];
-json_term(Tuple) when is_tuple(Tuple) ->
-    json_term(tuple_to_list(Tuple));
-json_term(true) ->
-    true;
-json_term(false) ->
-    false;
-json_term(null) ->
-    null;
-json_term(Atom) when is_atom(Atom) ->
-    atom_to_binary(Atom);
-json_term(Value) when is_binary(Value); is_integer(Value); is_float(Value) ->
-    Value;
-json_term(Value) ->
-    error({unsupported_json_term, Value}).
-
-json_key(Key) when is_binary(Key) -> Key;
-json_key(Key) when is_atom(Key) -> atom_to_binary(Key);
-json_key(Key) when is_integer(Key) -> integer_to_binary(Key);
-json_key(Key) -> error({unsupported_json_key, Key}).

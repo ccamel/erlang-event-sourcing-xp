@@ -13,7 +13,7 @@ start(_StartType, _StartArgs) ->
     {EventStore, SnapshotStore} = es_kernel_app:get_store_context(),
     {ok, _} = application:ensure_all_started([EventStore, SnapshotStore]),
     ok = es_kernel_registry:register(
-        bank_account, #{runtime => erlang, module => bank_account_aggregate}
+        bank_account, #{domain => #{runtime => erlang, module => bank_account_aggregate}}
     ),
     case application:get_env(es_xp, qjs_module) of
         {ok, QjsModule} ->
@@ -22,14 +22,16 @@ start(_StartType, _StartArgs) ->
             ok = es_kernel_registry:register(
                 promotion_campaign,
                 #{
-                    runtime => es_runtime_wasm_qjs,
-                    module => QjsModule,
-                    source => filename:join(PrivDir, "promotion_campaign.js"),
-                    timeout => 5000,
-                    limits => #{
-                        fuel => infinity,
-                        max_memory_pages => 4096,
-                        max_heap_words => 16 * 1024 * 1024
+                    domain => #{
+                        runtime => es_runtime_wasm_qjs,
+                        module => QjsModule,
+                        source => filename:join(PrivDir, "promotion_campaign.js"),
+                        timeout => 5000,
+                        limits => #{
+                            fuel => infinity,
+                            max_memory_pages => 4096,
+                            max_heap_words => 16 * 1024 * 1024
+                        }
                     }
                 }
             );

@@ -10,5 +10,5 @@ init() ->
 name() ->
     collect_projection.
 
-handle_event(#{type := Type}, Position, State) ->
+handle_event(#{data := #{type := Type}}, Position, State) ->
     {ok, State ++ [{Type, Position}]}.

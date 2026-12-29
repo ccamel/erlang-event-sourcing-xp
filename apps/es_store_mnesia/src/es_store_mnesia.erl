@@ -1,12 +1,14 @@
 -module(es_store_mnesia).
 -moduledoc """
 The Mnesia-based implementation of the event store.
+Stores historical envelopes as native Erlang terms in a `set` (RAM copies
+by default). Choose stable terms for data that must survive a restart.
+Legacy `ordered_set` journals cannot distinguish numeric stream IDs such as
+`1` and `1.0` and must be replaced offline, not reused.
 """.
 
 -behaviour(es_contract_event_store).
 -behaviour(es_contract_snapshot_store).
-
--include_lib("stdlib/include/qlc.hrl").
 
 -export([
     start/0,
@@ -22,15 +24,15 @@ The Mnesia-based implementation of the event store.
     event/0, stream_id/0, sequence/0, timestamp/0, snapshot/0, snapshot_data/0
 ]).
 
--type stream_id() :: es_contract_event:stream_id().
--type sequence() :: es_contract_event:sequence().
+-type stream_id() :: es_contract_stream:id().
+-type sequence() :: es_contract_stream:sequence().
 -type timestamp() :: non_neg_integer().
--type event() :: es_contract_event:t().
+-type event() :: es_contract_event_envelope:t().
 -type snapshot() :: es_contract_snapshot:t().
 -type snapshot_data() :: es_contract_snapshot:state().
 
 -record(event_record, {
-    key :: es_contract_event:key(),
+    key :: es_contract_event_envelope:key(),
     stream_id :: stream_id(),
     sequence :: sequence(),
     position :: es_contract_event_store:position(),
@@ -39,7 +41,7 @@ The Mnesia-based implementation of the event store.
 
 -record(snapshot_record, {
     stream_id :: stream_id(),
-    sequence :: sequence(),
+    sequence :: es_contract_snapshot:sequence(),
     timestamp :: non_neg_integer(),
     snapshot :: snapshot()
 }).
@@ -59,8 +61,12 @@ start() ->
     SnapshotTable = snapshot_table_name(),
     PositionCounterTable = position_counter_table_name(),
     try mnesia:table_info(EventTable, all) of
-        _ ->
-            ok
+        Properties ->
+            Fields = record_info(fields, event_record),
+            case maps:from_list(Properties) of
+                #{type := set, record_name := event_record, attributes := Fields} -> ok;
+                _ -> error({incompatible_journal, EventTable})
+            end
     catch
         exit:{aborted, {no_exists, EventTable, all}} ->
             case
@@ -69,8 +75,7 @@ start() ->
                     [
                         {attributes, record_info(fields, event_record)},
                         {record_name, event_record},
-                        {type, ordered_set},
-                        {index, [stream_id, sequence, position]}
+                        {type, set}
                     ]
                 )
             of
@@ -135,9 +140,9 @@ stop() ->
     {ok, NewSequence} | {error, Reason}
 when
     StreamId :: stream_id(),
-    ExpectedSequence :: sequence(),
+    ExpectedSequence :: es_contract_aggregate:revision(),
     Events :: [event()],
-    NewSequence :: sequence(),
+    NewSequence :: es_contract_aggregate:revision(),
     Reason :: term().
 append(StreamId, ExpectedSequence, Events) ->
     case es_contract_event_store:validate_append(StreamId, ExpectedSequence, Events) of
@@ -162,7 +167,7 @@ persist_events_in_tx(StreamId, ExpectedSequence, Events) ->
     [{_, global_position, CurrentPosition}] = mnesia:read(
         PositionCounterTable, global_position, write
     ),
-    ActualSequence = stream_sequence(StreamId),
+    ActualSequence = stream_sequence(StreamId, ExpectedSequence),
     case ExpectedSequence =:= ActualSequence of
         false ->
             {error, {wrong_expected_sequence, ExpectedSequence, ActualSequence}};
@@ -181,20 +186,37 @@ persist_at_sequence(PositionCounterTable, CurrentPosition, ExpectedSequence, Eve
     ok = persist_events_with_positions(Events, CurrentPosition),
     {ok, ExpectedSequence + NumEvents}.
 
-stream_sequence(StreamId) ->
-    case mnesia:index_read(event_table_name(), StreamId, #event_record.stream_id) of
+%% A contiguous stream ends at N iff N exists (or is zero) and N+1 does not.
+%% Probe exact primary keys on the normal path; only conflicts need a scan.
+stream_sequence(StreamId, Expected) ->
+    case
+        (Expected =:= 0 orelse event_exists(StreamId, Expected)) andalso
+            not event_exists(StreamId, Expected + 1)
+    of
+        true ->
+            Expected;
+        false ->
+            Pattern = {event_record, '_', '$1', '$2', '_', '_'},
+            Guard = [{'=:=', '$1', {const, StreamId}}],
+            Sequences = mnesia:select(event_table_name(), [{Pattern, Guard, ['$2']}]),
+            lists:foldl(fun erlang:max/2, 0, Sequences)
+    end.
+
+event_exists(StreamId, Sequence) ->
+    case mnesia:read(event_table_name(), {StreamId, Sequence}, read) of
         [] ->
-            0;
-        Records ->
-            lists:max([Sequence || #event_record{sequence = Sequence} <- Records])
+            false;
+        [Record] ->
+            case validate_record(Record) of
+                ok -> true;
+                {error, Reason} -> mnesia:abort({corrupted_event, Reason})
+            end
     end.
 
 persist_events_with_positions([], _Position) ->
     ok;
-persist_events_with_positions(
-    [#{stream_id := StreamId, sequence := Seq} = Event | Rest], Position
-) ->
-    Id = es_contract_event:key(Event),
+persist_events_with_positions([Event | Rest], Position) ->
+    {StreamId, Seq} = Id = es_contract_event_envelope:key(Event),
     Record = #event_record{
         key = Id,
         stream_id = StreamId,
@@ -225,39 +247,14 @@ persist_events_with_positions(
     AccIn :: term(),
     AccOut :: term(),
     Reason :: term().
-fold(StreamId, FoldFun, InitialAcc, Range) when
-    is_function(FoldFun, 3)
-->
-    From = es_contract_range:lower_bound(Range),
-    To = es_contract_range:upper_bound(Range),
-    FunQuery =
-        fun() ->
-            qlc:e(
-                qlc:q(
-                    [
-                        {E#event_record.sequence, E#event_record.event}
-                     || E <- mnesia:table(event_table_name()),
-                        E#event_record.stream_id =:= StreamId,
-                        E#event_record.sequence >= From,
-                        E#event_record.sequence < To
-                    ],
-                    []
-                )
-            )
-        end,
-    case mnesia:transaction(FunQuery) of
-        {atomic, EventPairs} ->
-            Result = lists:foldl(
-                fun({Seq, Event}, Acc) ->
-                    FoldFun(es_contract_event:from_storage(Event), Seq, Acc)
-                end,
-                InitialAcc,
-                EventPairs
-            ),
-            {ok, Result};
-        {aborted, Reason} ->
-            {error, Reason}
-    end.
+fold(StreamId, FoldFun, InitialAcc, Range) when is_function(FoldFun, 3) ->
+    Pattern = {event_record, '_', '$1', '$2', '_', '_'},
+    Guards = [
+        {'=:=', '$1', {const, StreamId}},
+        {'>=', '$2', es_contract_range:lower_bound(Range)},
+        {'<', '$2', es_contract_range:upper_bound(Range)}
+    ],
+    fold_selected([{Pattern, Guards, ['$_']}], #event_record.sequence, FoldFun, InitialAcc).
 
 -spec store(Snapshot) -> ok | {warning, Reason} when
     Snapshot :: snapshot(),
@@ -302,36 +299,43 @@ load_latest(StreamId) ->
     AccOut :: term(),
     Reason :: term().
 fold_all(FoldFun, InitialAcc, Range) when is_function(FoldFun, 3) ->
-    From = es_contract_range:lower_bound(Range),
-    To = es_contract_range:upper_bound(Range),
-    FunQuery =
-        fun() ->
-            qlc:e(
-                qlc:q(
-                    [
-                        {E#event_record.event, E#event_record.position}
-                     || E <- mnesia:table(event_table_name()),
-                        E#event_record.position >= From,
-                        E#event_record.position < To
-                    ]
-                )
-            )
-        end,
-    case mnesia:transaction(FunQuery) of
-        {atomic, Results} ->
-            %% Sort results by position since QLC doesn't guarantee order
-            Sorted = lists:sort(fun({_, P1}, {_, P2}) -> P1 =< P2 end, Results),
-            Result = lists:foldl(
-                fun({Event, Position}, Acc) ->
-                    FoldFun(es_contract_event:from_storage(Event), Position, Acc)
-                end,
-                InitialAcc,
-                Sorted
-            ),
-            {ok, Result};
+    Pattern = {event_record, '_', '_', '_', '$1', '_'},
+    Guards = [
+        {'>=', '$1', es_contract_range:lower_bound(Range)},
+        {'<', '$1', es_contract_range:upper_bound(Range)}
+    ],
+    fold_selected([{Pattern, Guards, ['$_']}], #event_record.position, FoldFun, InitialAcc).
+
+fold_selected(MatchSpec, Column, FoldFun, InitialAcc) ->
+    Query = fun() -> mnesia:select(event_table_name(), MatchSpec) end,
+    case mnesia:transaction(Query) of
+        {atomic, Records} ->
+            fold_records(lists:keysort(Column, Records), Column, FoldFun, InitialAcc);
         {aborted, Reason} ->
             {error, Reason}
     end.
+
+fold_records([], _Column, _FoldFun, Acc) ->
+    {ok, Acc};
+fold_records([Record | Rest], Column, FoldFun, Acc) ->
+    case validate_record(Record) of
+        ok ->
+            Next = FoldFun(Record#event_record.event, element(Column, Record), Acc),
+            fold_records(Rest, Column, FoldFun, Next);
+        {error, Reason} ->
+            {error, {corrupted_event, Reason}}
+    end.
+
+validate_record(#event_record{
+    key = {StreamId, Sequence},
+    stream_id = StreamId,
+    sequence = Sequence,
+    position = Position,
+    event = #{headers := #{stream_id := StreamId, sequence := Sequence}} = Event
+}) when is_integer(Position), Position >= 0 ->
+    es_contract_event_envelope:validate(Event);
+validate_record(_) ->
+    {error, invalid_event_record}.
 
 -spec event_table_name() -> atom().
 event_table_name() ->

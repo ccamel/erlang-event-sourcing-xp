@@ -1,74 +1,101 @@
 -module(es_kernel_registry).
--moduledoc """
-Registry that maps aggregate types to domain implementations.
+-moduledoc "Atomic, VM-lifetime declarations. Readers never load a runtime or call a provider.".
 
-A native Erlang domain implements `es_contract_aggregate`. Other runtime modules
-implement `es_contract_domain` and own their descriptor fields. Registrations
-happen during application startup and are then treated as immutable.
-""".
+-export([register/2, domain/1, event_schema/1]).
 
-%% Avoid conflict with erlang:register/2
--compile({no_auto_import, [register/2]}).
+-export_type([registration/0, error/0]).
 
--export([register/2, lookup/1]).
+-type registration() :: #{
+    domain => es_contract_domain:descriptor(),
+    event_schema => module()
+}.
 
--doc """
-Register a domain implementation for an aggregate type.
+-type error() ::
+    invalid_registration
+    | invalid_domain_descriptor
+    | {domain_module_unavailable, module(), term()}
+    | {missing_domain_callbacks, module(), [{atom(), arity()}]}
+    | es_kernel_event_schema:config_error()
+    | {registration_conflict, es_contract_aggregate:type()}
+    | {unknown_aggregate_type, es_contract_aggregate:type()}
+    | {domain_not_registered, es_contract_aggregate:type()}.
 
-Registration is idempotent for an identical descriptor and fails when the type
-already names another implementation. Before publishing a new descriptor, the
-registry loads its module and checks the required callback exports.
+-spec register(es_contract_aggregate:type(), registration()) -> ok | {error, error()}.
+register(Type, Registration) when is_atom(Type), is_map(Registration) ->
+    case
+        maps:without([domain, event_schema], Registration) =:= #{} andalso
+            is_atom(maps:get(event_schema, Registration, undefined))
+    of
+        true ->
+            Key = {?MODULE, Type},
+            case persistent_term:get(Key, undefined) of
+                undefined -> publish(Key, Registration);
+                Entry -> compare(Type, Registration, Entry)
+            end;
+        false ->
+            {error, invalid_registration}
+    end;
+register(_, _) ->
+    {error, invalid_registration}.
 
-Invalid descriptor shapes raise `{invalid_domain_descriptor, Domain}`. An
-unavailable module raises `{domain_module_unavailable, Module, Reason}`; missing
-exports raise `{missing_domain_callbacks, Module, [{Name, Arity}]}`. Runtime-owned
-fields are interpreted and validated by the runtime, not by the registry.
-""".
--spec register(AggregateType, Domain) -> ok when
-    AggregateType :: es_contract_event:aggregate_type(),
-    Domain :: es_contract_domain:descriptor().
-register(AggregateType, Domain) ->
-    case lookup(AggregateType) of
-        {error, not_found} ->
-            validate_domain(Domain),
-            persistent_term:put({?MODULE, type_to_domain, AggregateType}, Domain),
-            ok;
-        {ok, Domain} ->
-            ok;
-        {ok, ExistingDomain} ->
-            error({already_registered, {AggregateType, ExistingDomain}})
+publish({?MODULE, Type} = Key, Registration) ->
+    maybe
+        ok ?= validate_domain(Registration),
+        {ok, Schema} ?= build_schema(Registration),
+        Entry = #{registration => Registration, schema => Schema},
+        try
+            persistent_term:put_new(Key, Entry)
+        catch
+            %% A concurrent declaration won after our initial lookup.
+            error:badarg -> compare(Type, Registration, persistent_term:get(Key))
+        end
     end.
 
--doc "Look up the domain implementation registered for an aggregate type.".
--spec lookup(AggregateType) -> {ok, Domain} | {error, not_found} when
-    AggregateType :: es_contract_event:aggregate_type(),
-    Domain :: es_contract_domain:descriptor().
-lookup(AggregateType) ->
-    case persistent_term:get({?MODULE, type_to_domain, AggregateType}, undefined) of
-        undefined -> {error, not_found};
-        Domain -> {ok, Domain}
+compare(_, Registration, #{registration := Registration}) -> ok;
+compare(Type, _, _) -> {error, {registration_conflict, Type}}.
+
+-spec domain(es_contract_aggregate:type()) ->
+    {ok, es_contract_domain:descriptor()}
+    | {error, {unknown_aggregate_type | domain_not_registered, es_contract_aggregate:type()}}.
+domain(Type) ->
+    case persistent_term:get({?MODULE, Type}, undefined) of
+        #{registration := #{domain := Domain}} -> {ok, Domain};
+        undefined -> {error, {unknown_aggregate_type, Type}};
+        _ -> {error, {domain_not_registered, Type}}
     end.
 
-validate_domain(#{runtime := erlang, module := Module}) when is_atom(Module) ->
-    validate_module(Module, es_contract_aggregate:behaviour_info(callbacks));
-validate_domain(#{runtime := Runtime}) when is_atom(Runtime), Runtime =/= erlang ->
-    validate_module(Runtime, es_contract_domain:behaviour_info(callbacks));
-validate_domain(Domain) ->
-    error({invalid_domain_descriptor, Domain}).
+-spec event_schema(es_contract_aggregate:type()) ->
+    {ok, es_kernel_event_schema:t()}
+    | {error, {unknown_aggregate_type, es_contract_aggregate:type()}}.
+event_schema(Type) ->
+    case persistent_term:get({?MODULE, Type}, undefined) of
+        #{schema := Schema} -> {ok, Schema};
+        undefined -> {error, {unknown_aggregate_type, Type}}
+    end.
 
-validate_module(Module, Callbacks) ->
+build_schema(#{event_schema := Provider}) -> es_kernel_event_schema:new(Provider);
+build_schema(_) -> {ok, es_kernel_event_schema:new()}.
+
+validate_domain(#{domain := #{runtime := erlang, module := Module} = Domain}) when
+    is_atom(Module), map_size(Domain) =:= 2
+->
+    validate_module(Module, es_contract_aggregate);
+validate_domain(#{domain := #{runtime := Runtime}}) when is_atom(Runtime), Runtime =/= erlang ->
+    validate_module(Runtime, es_contract_domain);
+validate_domain(#{domain := _}) ->
+    {error, invalid_domain_descriptor};
+validate_domain(_) ->
+    ok.
+
+validate_module(Module, Behaviour) ->
     case code:ensure_loaded(Module) of
         {module, Module} ->
-            case
-                [
-                    {Name, Arity}
-                 || {Name, Arity} <- Callbacks,
-                    not erlang:function_exported(Module, Name, Arity)
-                ]
-            of
+            Required =
+                Behaviour:behaviour_info(callbacks) -- Behaviour:behaviour_info(optional_callbacks),
+            case [{F, A} || {F, A} <- Required, not erlang:function_exported(Module, F, A)] of
                 [] -> ok;
-                Missing -> error({missing_domain_callbacks, Module, Missing})
+                Missing -> {error, {missing_domain_callbacks, Module, Missing}}
             end;
         {error, Reason} ->
-            error({domain_module_unavailable, Module, Reason})
+            {error, {domain_module_unavailable, Module, Reason}}
     end.

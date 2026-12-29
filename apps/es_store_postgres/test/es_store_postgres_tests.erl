@@ -25,13 +25,17 @@ teardown(_StreamId) ->
     unset_store_configuration().
 
 store_contract(StreamId) ->
-    Metadata = #{correlation_id => <<"postgres-round-trip">>, timestamp => <<"business time">>},
+    Metadata = #{
+        correlation_id => <<"postgres-round-trip">>,
+        timestamp => <<"business time">>,
+        recorded_at => 99
+    },
     Envelope = es_contract_command_envelope:new(
         StreamId, es_contract_command:new(create, 1, #{}), #{metadata => Metadata}
     ),
-    Event1 = es_contract_event:from_command(Envelope, created, 1, 1, #{}),
-    LegacyEvent1 = maps:remove(id, Event1#{event_id => maps:get(id, Event1)}),
+    Event1 = es_contract_event_envelope:new(Envelope, 1, 1, es_contract_event:new(created, 1, #{})),
     Event2 = event(StreamId, 2, updated),
+    Unversioned = Event2#{data := maps:remove(schema_version, maps:get(data, Event2))},
     Event3 = event(StreamId, 3, <<"archived">>),
     InvalidEvent = event(StreamId, 3, skipped),
     StaleEvent = event(StreamId, 1, stale),
@@ -51,7 +55,12 @@ store_contract(StreamId) ->
             {error, {wrong_expected_sequence, 1, 0}},
             es_store_postgres:append(StreamId, 1, [])
         ),
-        ?_assertEqual({ok, 1}, es_store_postgres:append(StreamId, 0, [LegacyEvent1])),
+        ?_assertEqual(
+            {error, invalid_event_envelope},
+            es_store_postgres:append(StreamId, 0, [Event1, Unversioned])
+        ),
+        ?_assertEqual({ok, []}, stored_events(StreamId)),
+        ?_assertEqual({ok, 1}, es_store_postgres:append(StreamId, 0, [Event1])),
         ?_assertEqual(
             {ok, {<<"postgres_store_test">>, <<"created">>, 1}},
             indexed_event_fields(StreamId)
@@ -103,7 +112,9 @@ store_contract(StreamId) ->
         ?_assertEqual(ok, es_store_postgres:store(Snapshot2)),
         ?_assertEqual(ok, es_store_postgres:store(Snapshot1)),
         ?_assertEqual({ok, Snapshot2}, es_store_postgres:load_latest(StreamId)),
-        ?_test(concurrent_append_is_atomic(ConcurrentStreamId, ConcurrentEventA, ConcurrentEventB))
+        ?_test(concurrent_append_is_atomic(ConcurrentStreamId, ConcurrentEventA, ConcurrentEventB)),
+        ?_test(raw_history_survives_reopen({postgres_store_test, {history, element(2, StreamId)}})),
+        ?_test(corrupt_rows_are_not_rewritten(StreamId))
     ].
 
 configure_store() ->
@@ -147,8 +158,9 @@ test_connection_options() ->
     ].
 
 event(StreamId, Sequence, Type) ->
-    es_contract_event:new(
-        postgres_store_test, Type, StreamId, Sequence, #{timestamp => Sequence}, #{}
+    Command = es_contract_command_envelope:new(StreamId, es_contract_command:new(change, 1, #{})),
+    es_contract_event_envelope:new(
+        Command, Sequence, Sequence, es_contract_event:new(Type, 1, #{})
     ).
 
 indexed_event_fields(StreamId) ->
@@ -157,8 +169,8 @@ indexed_event_fields(StreamId) ->
         case
             epgsql:equery(
                 Connection,
-                "SELECT aggregate_type, event_type, occurred_at FROM es_events WHERE stream_id = $1",
-                [term_to_binary(StreamId, [compressed])]
+                "SELECT aggregate_type, event_type, recorded_at FROM es_events WHERE stream_id = $1",
+                [term_to_binary(StreamId, [compressed, deterministic])]
             )
         of
             {ok, _Columns, [Fields]} ->
@@ -179,7 +191,7 @@ event_types(StreamId, Range) ->
     case
         es_store_postgres:fold(
             StreamId,
-            fun(#{type := Type}, _Sequence, Types) -> [Type | Types] end,
+            fun(#{data := #{type := Type}}, _Sequence, Types) -> [Type | Types] end,
             [],
             Range
         )
@@ -233,7 +245,9 @@ global_range_is_bounded(StreamId, FirstEvent) ->
 stream_positions(StreamId) ->
     es_store_postgres:fold_all(
         fun
-            (#{stream_id := EventStreamId}, Position, Positions) when EventStreamId =:= StreamId ->
+            (#{headers := #{stream_id := EventStreamId}}, Position, Positions) when
+                EventStreamId =:= StreamId
+            ->
                 [Position | Positions];
             (_Event, _Position, Positions) ->
                 Positions
@@ -246,7 +260,7 @@ global_events(StreamId, Range) ->
     case
         es_store_postgres:fold_all(
             fun
-                (#{stream_id := EventStreamId} = Event, _Position, Events) when
+                (#{headers := #{stream_id := EventStreamId}} = Event, _Position, Events) when
                     EventStreamId =:= StreamId
                 ->
                     [Event | Events];
@@ -262,6 +276,89 @@ global_events(StreamId, Range) ->
         {error, _Reason} = Error ->
             Error
     end.
+
+raw_history_survives_reopen(StreamId) ->
+    Command = es_contract_command_envelope:new(
+        StreamId,
+        es_contract_command:new(change, 9, #{}),
+        #{id => <<0:128>>, metadata => #{<<"tags">> => [<<0, 255>>], recorded_at => 0}}
+    ),
+    History = [
+        es_contract_event_envelope:new(
+            Command, Sequence, 100, es_contract_event:new(<<"changed">>, Version, Payload)
+        )
+     || {Sequence, Version, Payload} <- [
+            {1, 1, 17},
+            {2, 2, #{amount => 17}},
+            {3, 3, #{1 => 17, 1.0 => 17.0}}
+        ]
+    ],
+    ?assertEqual({ok, 3}, es_store_postgres:append(StreamId, 0, History)),
+    ok = application:stop(es_store_postgres),
+    ok = es_store_postgres:start(),
+    ?assertEqual({ok, History}, stored_events(StreamId)),
+    ?assertEqual({ok, History}, global_events(StreamId, es_contract_range:new(0, infinity))).
+
+corrupt_rows_are_not_rewritten(StreamId) ->
+    %% Shadow the journal on the store's own session. No malformed row is ever
+    %% visible to other tests, including global readers on another connection.
+    #{connection := Connection} = sys:get_state(es_store_postgres),
+    {ok, _, []} = epgsql:squery(Connection, "BEGIN"),
+    try
+        {ok, _, []} = epgsql:squery(
+            Connection, "CREATE TEMP TABLE es_events (LIKE es_events INCLUDING ALL)"
+        ),
+        Legacy = #{
+            aggregate_type => postgres_store_test,
+            stream_id => StreamId,
+            sequence => 1,
+            event_id => <<1:128>>,
+            type => created,
+            metadata => #{timestamp => 1},
+            payload => #{}
+        },
+        #{data := Data} = Event = event(StreamId, 2, created),
+        Unversioned = Event#{data := maps:remove(schema_version, Data)},
+        Mismatched = event(StreamId, 4, created),
+        lists:foreach(
+            fun({Sequence, Bytes}) ->
+                assert_corrupt_row(Connection, StreamId, Sequence, Bytes)
+            end,
+            [
+                {1, term_to_binary(Legacy)},
+                {2, term_to_binary(Unversioned)},
+                {3, term_to_binary(Mismatched)},
+                {4, <<"not an external term">>},
+                {5, <<(term_to_binary(event(StreamId, 5, created)))/binary, 0>>}
+            ]
+        )
+    after
+        {ok, _, []} = epgsql:squery(Connection, "ROLLBACK")
+    end.
+
+assert_corrupt_row(Connection, StreamId, Sequence, Bytes) ->
+    {ok, 1, _, [{Position}]} = epgsql:equery(
+        Connection,
+        "INSERT INTO pg_temp.es_events "
+        "(aggregate_type, event_type, recorded_at, stream_id, sequence, event) "
+        "VALUES ('postgres_store_test', 'created', $1, $2, $1, $3) RETURNING position",
+        [Sequence, term_to_binary(StreamId, [compressed, deterministic]), Bytes]
+    ),
+    Fail = fun(_, _, _) -> error(delivered_corrupt_event) end,
+    ?assertMatch(
+        {error, {corrupted_event, _}},
+        es_store_postgres:fold(StreamId, Fail, [], es_contract_range:new(Sequence, Sequence + 1))
+    ),
+    ?assertMatch(
+        {error, {corrupted_event, _}},
+        es_store_postgres:fold_all(Fail, [], es_contract_range:new(Position, Position + 1))
+    ),
+    ?assertMatch(
+        {ok, _, [{Bytes}]},
+        epgsql:equery(Connection, "SELECT event FROM pg_temp.es_events WHERE position = $1", [
+            Position
+        ])
+    ).
 
 concurrent_append_is_atomic(StreamId, EventA, EventB) ->
     Results = concurrent_append_results(StreamId, EventA, EventB),

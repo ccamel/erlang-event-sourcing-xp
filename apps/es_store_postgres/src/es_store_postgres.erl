@@ -3,10 +3,15 @@
 -moduledoc """
 PostgreSQL implementation of the event and snapshot store contracts.
 
-Events and snapshots are stored as compressed Erlang external terms. PostgreSQL
-owns the durable global event position through an identity column; stream-local
-sequence numbers and global positions are both ordered by SQL queries.
+Events and snapshots are stored as compressed Erlang external terms. Reads
+require their atoms to be loaded on the node. Use stable data, not process
+identities or executable terms. Event stream keys use deterministic encoding.
+PostgreSQL owns the global position; positions, sequences and recording times
+must fit a signed BIGINT. The indexed fields are projections of the original
+envelope, never a source of defaults or schema upgrades.
 """.
+
+-include_lib("epgsql/include/epgsql.hrl").
 
 -behaviour(es_contract_event_store).
 -behaviour(es_contract_snapshot_store).
@@ -15,17 +20,22 @@ sequence numbers and global positions are both ordered by SQL queries.
 -export([start/0, stop/0, start_link/0, append/3, fold/4, fold_all/3, store/1, load_latest/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
--type stream_id() :: es_contract_event:stream_id().
--type sequence() :: es_contract_event:sequence().
--type event() :: es_contract_event:t().
+-type stream_id() :: es_contract_stream:id().
+-type sequence() :: es_contract_stream:sequence().
+-type revision() :: es_contract_aggregate:revision().
+-type event() :: es_contract_event_envelope:t().
 -type snapshot() :: es_contract_snapshot:t().
 -type state() :: #{connection := pid() | undefined}.
 
 -define(APP, es_store_postgres).
 -define(SERVER, ?MODULE).
 -define(INSERT_EVENT_SQL,
-    "INSERT INTO es_events (aggregate_type, event_type, occurred_at, stream_id, sequence, event) "
+    "INSERT INTO es_events (aggregate_type, event_type, recorded_at, stream_id, sequence, event) "
     "VALUES ($1, $2, $3, $4, $5, $6)"
+).
+-define(SELECT_EVENTS,
+    "SELECT position, aggregate_type, event_type, recorded_at, stream_id, sequence, event "
+    "FROM es_events "
 ).
 %% ponytail: global append lock; partition only with a commit-ordered position allocator.
 -define(EVENT_LOG_LOCK_SQL, "SELECT pg_advisory_xact_lock(1211474465, 1896208284)").
@@ -57,7 +67,7 @@ stop() ->
 start_link() ->
     gen_server:start_link({local, ?SERVER}, ?MODULE, [], []).
 
--spec append(stream_id(), sequence(), [event()]) -> {ok, sequence()} | {error, term()}.
+-spec append(stream_id(), revision(), [event()]) -> {ok, revision()} | {error, term()}.
 append(StreamId, ExpectedSequence, Events) ->
     case es_contract_event_store:validate_append(StreamId, ExpectedSequence, Events) of
         ok ->
@@ -98,8 +108,9 @@ load_latest(StreamId) ->
 
 -spec init([]) -> {ok, #{connection := undefined}}.
 init([]) ->
-    %% Load event and provenance key atoms before decoding persisted terms with [safe].
-    {module, es_contract_event} = code:ensure_loaded(es_contract_event),
+    %% Load the structural atoms before the first safe decode, even on a read-only node.
+    {module, es_contract_event_envelope} = code:ensure_loaded(es_contract_event_envelope),
+    {module, es_contract_message} = code:ensure_loaded(es_contract_message),
     {ok, #{connection => undefined}}.
 
 -spec handle_call(term(), gen_server:from(), state()) -> {reply, term(), state()}.
@@ -212,16 +223,18 @@ ensure_schema(Connection) ->
         "CREATE TABLE IF NOT EXISTS es_events ("
         "aggregate_type TEXT NOT NULL, "
         "event_type BYTEA NOT NULL, "
-        "occurred_at BIGINT, "
+        "recorded_at BIGINT NOT NULL CHECK (recorded_at >= 0), "
         "stream_id BYTEA NOT NULL, "
-        "sequence BIGINT NOT NULL CHECK (sequence >= 0), "
+        "sequence BIGINT NOT NULL CHECK (sequence > 0), "
         "position BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, "
         "event BYTEA NOT NULL, "
         "UNIQUE (stream_id, sequence))",
+        %% Reject a pre-envelope table before creating any indexes or snapshot tables.
+        ?SELECT_EVENTS "LIMIT 0",
         "CREATE INDEX IF NOT EXISTS es_events_type_position_idx "
         "ON es_events (aggregate_type, event_type, position)",
-        "CREATE INDEX IF NOT EXISTS es_events_type_occurred_at_position_idx "
-        "ON es_events (aggregate_type, occurred_at, position) WHERE occurred_at IS NOT NULL",
+        "CREATE INDEX IF NOT EXISTS es_events_type_recorded_at_position_idx "
+        "ON es_events (aggregate_type, recorded_at, position)",
         "CREATE TABLE IF NOT EXISTS es_snapshots ("
         "stream_id BYTEA PRIMARY KEY, "
         "sequence BIGINT NOT NULL CHECK (sequence >= 0), "
@@ -236,6 +249,8 @@ execute_statements(Connection, [Statement | Rest]) ->
             execute_statements(Connection, Rest);
         {ok, _Columns, []} ->
             execute_statements(Connection, Rest);
+        {error, #error{codename = undefined_column} = Reason} ->
+            {error, {incompatible_journal, Reason}};
         {error, Reason} ->
             {error, Reason}
     end.
@@ -243,9 +258,9 @@ execute_statements(Connection, [Statement | Rest]) ->
 execute_request({append, StreamId, ExpectedSequence, Events}, Connection) ->
     append_events(Connection, StreamId, ExpectedSequence, Events);
 execute_request({fold, StreamId, FoldFun, Acc0, Range}, Connection) ->
-    fold_stream(Connection, StreamId, FoldFun, Acc0, Range);
+    fold_events(Connection, stream_query(StreamId, Range), sequence, FoldFun, Acc0);
 execute_request({fold_all, FoldFun, Acc0, Range}, Connection) ->
-    fold_global(Connection, FoldFun, Acc0, Range);
+    fold_events(Connection, global_query(Range), position, FoldFun, Acc0);
 execute_request({store, Snapshot}, Connection) ->
     store_snapshot(Connection, Snapshot);
 execute_request({load_latest, StreamId}, Connection) ->
@@ -256,8 +271,8 @@ request_error({store, _Snapshot}, Reason) ->
 request_error(_Request, Reason) ->
     {error, Reason}.
 
--spec append_events(pid(), stream_id(), sequence(), [event()]) ->
-    {ok, sequence()} | {error, term()}.
+-spec append_events(pid(), stream_id(), revision(), [event()]) ->
+    {ok, revision()} | {error, term()}.
 append_events(Connection, StreamId, ExpectedSequence, Events) ->
     try
         epgsql:with_transaction(Connection, fun(TransactionConnection) ->
@@ -294,13 +309,13 @@ lock_event_log(Connection) ->
             error({event_log_lock_failed, Reason})
     end.
 
--spec stream_sequence(pid(), stream_id()) -> sequence().
+-spec stream_sequence(pid(), stream_id()) -> revision().
 stream_sequence(Connection, StreamId) ->
     case
         epgsql:equery(
             Connection,
             "SELECT COALESCE(MAX(sequence), 0) FROM es_events WHERE stream_id = $1",
-            [encode(StreamId)]
+            [stream_key(StreamId)]
         )
     of
         {ok, _Columns, [{ActualSequence}]} ->
@@ -312,30 +327,11 @@ stream_sequence(Connection, StreamId) ->
 -spec insert_events(pid(), [event()]) -> ok.
 insert_events(_Connection, []) ->
     ok;
-insert_events(
-    Connection,
-    [
-        #{
-            aggregate_type := AggregateType,
-            type := EventType,
-            stream_id := StreamId,
-            sequence := Sequence,
-            metadata := Metadata
-        } = Event
-        | Rest
-    ]
-) ->
+insert_events(Connection, [Event | Rest]) ->
+    {Aggregate, Type, RecordedAt, StreamKey, Sequence} = event_columns(Event),
     case
         epgsql:equery(Connection, ?INSERT_EVENT_SQL, [
-            atom_to_binary(AggregateType, utf8),
-            type_to_binary(EventType),
-            case Event of
-                #{headers := #{recorded_at := RecordedAt}} -> RecordedAt;
-                _ -> maps:get(timestamp, Metadata, null)
-            end,
-            encode(StreamId),
-            Sequence,
-            encode(Event)
+            Aggregate, Type, RecordedAt, StreamKey, Sequence, encode(Event)
         ])
     of
         {ok, 1} ->
@@ -344,25 +340,30 @@ insert_events(
             error({insert_failed, Reason})
     end.
 
--spec type_to_binary(es_contract_event:type()) -> binary().
+event_columns(#{
+    headers := #{
+        stream_id := {Aggregate, _} = StreamId,
+        sequence := Sequence,
+        recorded_at := RecordedAt
+    },
+    data := #{type := Type}
+}) ->
+    {
+        atom_to_binary(Aggregate, utf8),
+        type_to_binary(Type),
+        RecordedAt,
+        stream_key(StreamId),
+        Sequence
+    }.
+
+stream_key(StreamId) ->
+    term_to_binary(StreamId, [compressed, deterministic]).
+
+-spec type_to_binary(es_contract_message:type()) -> binary().
 type_to_binary(Type) when is_atom(Type) ->
     atom_to_binary(Type, utf8);
 type_to_binary(Type) when is_binary(Type) ->
     Type.
--spec fold_stream(
-    pid(), stream_id(), fun((event(), sequence(), AccIn) -> AccOut), Acc0, es_contract_range:range()
-) -> {ok, AccOut} | {error, term()} when
-    AccIn :: term(),
-    AccOut :: term(),
-    Acc0 :: AccIn.
-fold_stream(Connection, StreamId, FoldFun, Acc0, Range) ->
-    {Sql, Params} = stream_query(StreamId, Range),
-    case epgsql:equery(Connection, Sql, Params) of
-        {ok, _Columns, Rows} ->
-            fold_stream_rows(Rows, FoldFun, Acc0);
-        {error, Reason} ->
-            {error, Reason}
-    end.
 
 -spec stream_query(stream_id(), es_contract_range:range()) -> {iodata(), [term()]}.
 stream_query(StreamId, Range) ->
@@ -370,55 +371,15 @@ stream_query(StreamId, Range) ->
     case es_contract_range:upper_bound(Range) of
         infinity ->
             {
-                "SELECT sequence, event FROM es_events "
-                "WHERE stream_id = $1 AND sequence >= $2 ORDER BY sequence",
-                [encode(StreamId), From]
+                ?SELECT_EVENTS "WHERE stream_id = $1 AND sequence >= $2 ORDER BY sequence",
+                [stream_key(StreamId), From]
             };
         To ->
             {
-                "SELECT sequence, event FROM es_events "
+                ?SELECT_EVENTS
                 "WHERE stream_id = $1 AND sequence >= $2 AND sequence < $3 ORDER BY sequence",
-                [encode(StreamId), From, To]
+                [stream_key(StreamId), From, To]
             }
-    end.
-
--spec fold_stream_rows([tuple()], fun((event(), sequence(), AccIn) -> AccOut), Acc0) ->
-    {ok, AccOut} | {error, term()}
-when
-    AccIn :: term(),
-    AccOut :: term(),
-    Acc0 :: AccIn.
-fold_stream_rows(Rows, FoldFun, Acc0) ->
-    try
-        {ok,
-            lists:foldl(
-                fun({Sequence, EncodedEvent}, Acc) ->
-                    FoldFun(es_contract_event:from_storage(decode(EncodedEvent)), Sequence, Acc)
-                end,
-                Acc0,
-                Rows
-            )}
-    catch
-        Class:Reason ->
-            {error, {Class, Reason}}
-    end.
-
--spec fold_global(
-    pid(),
-    fun((event(), es_contract_event_store:position(), AccIn) -> AccOut),
-    Acc0,
-    es_contract_range:range()
-) -> {ok, AccOut} | {error, term()} when
-    AccIn :: term(),
-    AccOut :: term(),
-    Acc0 :: AccIn.
-fold_global(Connection, FoldFun, Acc0, Range) ->
-    {Sql, Params} = global_query(Range),
-    case epgsql:equery(Connection, Sql, Params) of
-        {ok, _Columns, Rows} ->
-            fold_global_rows(Rows, FoldFun, Acc0);
-        {error, Reason} ->
-            {error, Reason}
     end.
 
 global_query(Range) ->
@@ -426,36 +387,59 @@ global_query(Range) ->
     case es_contract_range:upper_bound(Range) of
         infinity ->
             {
-                "SELECT position, event FROM es_events WHERE position >= $1 ORDER BY position",
+                ?SELECT_EVENTS "WHERE position >= $1 ORDER BY position",
                 [From]
             };
         To ->
             {
-                "SELECT position, event FROM es_events "
-                "WHERE position >= $1 AND position < $2 ORDER BY position",
+                ?SELECT_EVENTS "WHERE position >= $1 AND position < $2 ORDER BY position",
                 [From, To]
             }
     end.
 
--spec fold_global_rows(
-    [tuple()], fun((event(), es_contract_event_store:position(), AccIn) -> AccOut), Acc0
-) -> {ok, AccOut} | {error, term()} when
-    AccIn :: term(),
-    AccOut :: term(),
-    Acc0 :: AccIn.
-fold_global_rows(Rows, FoldFun, Acc0) ->
-    try
-        {ok,
-            lists:foldl(
-                fun({Position, EncodedEvent}, Acc) ->
-                    FoldFun(es_contract_event:from_storage(decode(EncodedEvent)), Position, Acc)
+fold_events(Connection, {Sql, Params}, View, FoldFun, Acc) ->
+    case epgsql:equery(Connection, Sql, Params) of
+        {ok, _Columns, Rows} ->
+            fold_rows(Rows, View, FoldFun, Acc);
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+fold_rows([], _View, _FoldFun, Acc) ->
+    {ok, Acc};
+fold_rows([Row | Rest], View, FoldFun, Acc) ->
+    {Position, Aggregate, Type, RecordedAt, StreamKey, Sequence, Encoded} = Row,
+    Columns = {Aggregate, Type, RecordedAt, StreamKey, Sequence},
+    case decode_event(Encoded, Columns) of
+        {ok, Event} ->
+            Index =
+                case View of
+                    sequence -> Sequence;
+                    position -> Position
                 end,
-                Acc0,
-                Rows
-            )}
+            try FoldFun(Event, Index, Acc) of
+                Next -> fold_rows(Rest, View, FoldFun, Next)
+            catch
+                Class:Reason -> {error, {Class, Reason}}
+            end;
+        {error, Reason} ->
+            {error, {corrupted_event, Reason}}
+    end.
+
+decode_event(Encoded, Columns) ->
+    try binary_to_term(Encoded, [safe, used]) of
+        {Event, Used} when Used =:= byte_size(Encoded) ->
+            maybe
+                ok ?= es_contract_event_envelope:validate(Event),
+                case event_columns(Event) of
+                    Columns -> {ok, Event};
+                    _ -> {error, inconsistent_event_columns}
+                end
+            end;
+        _ ->
+            {error, invalid_encoding}
     catch
-        Class:Reason ->
-            {error, {Class, Reason}}
+        error:badarg -> {error, invalid_encoding}
     end.
 
 -spec store_snapshot(pid(), snapshot()) -> ok | {warning, term()}.

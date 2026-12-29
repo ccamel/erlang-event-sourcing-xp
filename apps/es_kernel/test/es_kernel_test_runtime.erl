@@ -1,37 +1,49 @@
 -module(es_kernel_test_runtime).
-
 -behaviour(es_contract_domain).
 
--export([init/1, handle_command/3, apply_event/3, event_type/2]).
+-export([init/1, handle_command/3, apply_event/3]).
 
-init(#{initial := Initial}) ->
-    #{balance => Initial}.
+init(#{fail := init}) -> {error, timeout};
+init(#{initial := Initial}) -> {ok, #{balance => Initial}}.
 
 handle_command(#{step := Step}, #{schema_version := 1, type := credit, payload := Units}, _) ->
-    {ok, [{credit, Units * Step}]};
+    accept([{credit, Units * Step}]);
 handle_command(
     #{step := Step}, #{schema_version := 1, type := credit_pair, payload := {First, Second}}, _
 ) ->
-    {ok, [{credit, First * Step}, {credit, Second * Step}]};
+    accept([{credit, First * Step}, {credit, Second * Step}]);
 handle_command(_, #{schema_version := 1, type := withdraw, payload := Amount}, #{balance := Balance}) when
     Amount > Balance
 ->
-    {error, insufficient_balance};
+    {ok, {rejected, insufficient_balance}};
 handle_command(_, #{schema_version := 1, type := withdraw, payload := Amount}, _) ->
-    {ok, [{debit, Amount}]};
+    accept([{debit, Amount}]);
 handle_command(_, #{schema_version := 1, type := check_balance, payload := Balance}, #{
     balance := Balance
 }) ->
-    {ok, []};
+    {ok, {accepted, []}};
 handle_command(_, #{schema_version := 1, type := check_balance}, _) ->
-    {error, balance_mismatch};
+    {ok, {rejected, balance_mismatch}};
 handle_command(_, #{schema_version := 1, type := idle}, _) ->
-    {ok, []}.
+    {ok, {accepted, []}};
+handle_command(_, #{type := fail}, _) ->
+    {error, {execution_failed, trap}}.
 
-apply_event(#{initial := _}, {credit, Amount}, #{balance := Balance}) ->
-    #{balance => Balance + Amount};
-apply_event(#{initial := _}, {debit, Amount}, #{balance := Balance}) ->
-    #{balance => Balance - Amount}.
+accept(Changes) ->
+    {ok,
+        {accepted, [es_contract_event:new(<<"balance_changed">>, 1, Change) || Change <- Changes]}}.
 
-event_type(#{event_type := Type}, {_, _}) ->
-    Type.
+apply_event(#{fail := apply}, _, _) ->
+    {error, timeout};
+apply_event(
+    _, #{type := <<"balance_changed">>, schema_version := 1, payload := {credit, Amount}}, #{
+        balance := Balance
+    }
+) ->
+    {ok, #{balance => Balance + Amount}};
+apply_event(
+    _, #{type := <<"balance_changed">>, schema_version := 1, payload := {debit, Amount}}, #{
+        balance := Balance
+    }
+) ->
+    {ok, #{balance => Balance - Amount}}.

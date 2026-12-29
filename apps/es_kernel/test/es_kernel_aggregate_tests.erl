@@ -26,7 +26,7 @@ setup() ->
     application:set_env(es_kernel, snapshot_store, es_store_ets),
     %% Register aggregate type mapping for tests
     es_kernel_registry:register(
-        bank_account, #{runtime => erlang, module => bank_account_aggregate}
+        bank_account, #{domain => #{runtime => erlang, module => bank_account_aggregate}}
     ),
     StoreContext = es_kernel_app:get_store_context(),
     {EventStore, SnapshotStore} = StoreContext,
@@ -51,8 +51,8 @@ teardown({EventStore, SnapshotStore}) ->
 -define(assertState(Pid, Id, ExpectedState, ExpectedSeq), begin
     StoreCtx = es_kernel_app:get_store_context(),
     ?assertMatch(
-        {state, bank_account, #{runtime := erlang, module := bank_account_aggregate}, StoreCtx, Id,
-            ExpectedState, ExpectedSeq, _, _, _, _, _},
+        {state, bank_account, #{runtime := erlang, module := bank_account_aggregate}, _, StoreCtx,
+            Id, ExpectedState, ExpectedSeq, _, _, _, _, _},
         sys:get_state(Pid)
     )
 end).
@@ -267,7 +267,11 @@ aggregate_retry_from_snapshot() ->
             es_kernel_aggregate:execute(Rehydrated, cmd(withdraw, Id, #{amount => 2}))
         ),
         ?assertMatch(
-            [#{sequence := 1}, #{sequence := 2}, #{sequence := 3}],
+            [
+                #{headers := #{sequence := 1}},
+                #{headers := #{sequence := 2}},
+                #{headers := #{sequence := 3}}
+            ],
             es_kernel_store:retrieve_events(Store, Stream, es_contract_range:new(1, infinity))
         )
     after
@@ -345,7 +349,7 @@ aggregate_concurrent_writers() ->
             lists:sort([Result || {_, Result} <- Results])
         ),
         [{Loser, _}] = [{Pid, Result} || {Pid, {error, _} = Result} <- Results],
-        [#{sequence := 1, payload := #{amount := Balance}}] =
+        [#{headers := #{sequence := 1}, data := #{payload := #{amount := Balance}}}] =
             es_kernel_store:retrieve_events(
                 Store, {bank_account, Id}, es_contract_range:new(0, infinity)
             ),
@@ -358,7 +362,10 @@ aggregate_concurrent_writers() ->
             {error, insufficient_funds},
             es_kernel_aggregate:execute(Loser, cmd(withdraw, Id, #{amount => 1}))
         ),
-        [#{sequence := 1}, #{sequence := 2, payload := #{amount := Balance}}] =
+        [
+            #{headers := #{sequence := 1}},
+            #{headers := #{sequence := 2}, data := #{payload := #{amount := Balance}}}
+        ] =
             es_kernel_store:retrieve_events(
                 Store, {bank_account, Id}, es_contract_range:new(0, infinity)
             )
@@ -402,12 +409,12 @@ aggregate_retry_on_stale_writer() ->
         ?assertEqual(ok, es_kernel_aggregate:execute(B, cmd(deposit, Id, #{amount => 1}))),
         ?assertMatch(
             [
-                #{type := deposited, sequence := 1},
-                #{type := deposited, sequence := 2},
-                #{type := withdrawn, sequence := 3},
-                #{type := deposited, sequence := 4},
-                #{type := deposited, sequence := 5},
-                #{type := deposited, sequence := 6}
+                #{headers := #{sequence := 1}, data := #{type := deposited}},
+                #{headers := #{sequence := 2}, data := #{type := deposited}},
+                #{headers := #{sequence := 3}, data := #{type := withdrawn}},
+                #{headers := #{sequence := 4}, data := #{type := deposited}},
+                #{headers := #{sequence := 5}, data := #{type := deposited}},
+                #{headers := #{sequence := 6}, data := #{type := deposited}}
             ],
             es_kernel_store:retrieve_events(
                 Store, {bank_account, Id}, es_contract_range:new(1, infinity)
@@ -462,8 +469,8 @@ aggregate_event_context() ->
         [First, Second] = es_kernel_store:retrieve_events(
             Store, {bank_account, Id}, es_contract_range:new(0, infinity)
         ),
-        #{id := FirstId, headers := #{command_id := CommandId}} = First,
-        #{id := SecondId, headers := #{command_id := NewCommandId}} = Second,
+        #{headers := #{id := FirstId, command_id := CommandId}} = First,
+        #{headers := #{id := SecondId, command_id := NewCommandId}} = Second,
         ?assertNot(maps:is_key(tags, First)),
         ?assertMatch(<<_:128>>, FirstId),
         ?assertMatch(<<_:128>>, SecondId),

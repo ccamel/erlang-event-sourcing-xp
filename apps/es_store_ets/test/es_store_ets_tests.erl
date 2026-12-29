@@ -7,8 +7,14 @@
 -define(POSITION_COUNTER_TABLE, es_store_ets_test_position_counter).
 -define(STREAM_SEQUENCE_TABLE, es_store_ets_test_stream_sequences).
 
-stop_is_idempotent_test_() ->
-    {foreach, fun setup/0, fun teardown/1, [fun stop_is_idempotent/0, fun rebuild_stream_heads/0]}.
+store_test_() ->
+    {foreach, fun setup/0, fun teardown/1, [
+        fun stop_is_idempotent/0,
+        fun rebuild_stream_heads/0,
+        fun exact_stream_keys/0,
+        fun reject_legacy_table/0,
+        fun reject_corrupted_event/0
+    ]}.
 
 setup() ->
     application:set_env(es_store_ets, event_table_name, ?EVENT_TABLE),
@@ -35,10 +41,61 @@ stop_is_idempotent() ->
 
 rebuild_stream_heads() ->
     Stream = {user, <<"rebuild">>},
-    First = es_contract_event:new(user, created, Stream, 1, #{timestamp => 0}, #{}),
-    Second = es_contract_event:new(user, updated, Stream, 2, #{timestamp => 0}, #{}),
+    First = event(Stream, 1, created),
+    Second = event(Stream, 2, updated),
     ok = es_store_ets:start(),
     ?assertEqual({ok, 1}, es_store_ets:append(Stream, 0, [First])),
     true = ets:delete(?STREAM_SEQUENCE_TABLE),
     ok = es_store_ets:start(),
     ?assertEqual({ok, 2}, es_store_ets:append(Stream, 1, [Second])).
+
+exact_stream_keys() ->
+    ok = es_store_ets:start(),
+    Streams = [{user, 1}, {user, 1.0}, {user, '_'}, {user, #{a => 1}}, {user, #{a => 1, b => 2}}],
+    Events = [{Stream, event(Stream, 1, created)} || Stream <- Streams],
+    lists:foreach(
+        fun({Stream, Event}) -> ?assertEqual({ok, 1}, es_store_ets:append(Stream, 0, [Event])) end,
+        Events
+    ),
+    Range = es_contract_range:new(0, infinity),
+    lists:foreach(
+        fun({Stream, Event}) ->
+            ?assertEqual({ok, [Event]}, es_store_ets:fold(Stream, fun collect/3, [], Range))
+        end,
+        Events
+    ).
+
+reject_legacy_table() ->
+    Stream = {user, <<"legacy">>},
+    Key = {Stream, 1},
+    Legacy = #{stream_id => Stream, sequence => 1, event_id => <<1:128>>, payload => #{}},
+    Row = {event_record, Key, Stream, 1, 0, Legacy},
+    _ = ets:new(?EVENT_TABLE, [ordered_set, named_table, public, {keypos, 2}]),
+    true = ets:insert(?EVENT_TABLE, Row),
+    ?assertError({incompatible_journal, ?EVENT_TABLE}, es_store_ets:start()),
+    ?assertEqual([Row], ets:lookup(?EVENT_TABLE, Key)).
+
+reject_corrupted_event() ->
+    ok = es_store_ets:start(),
+    Stream = {user, <<"corrupt">>},
+    #{data := Data} = Event = event(Stream, 1, created),
+    Key = es_contract_event_envelope:key(Event),
+    {ok, 1} = es_store_ets:append(Stream, 0, [Event]),
+    [Row] = ets:lookup(?EVENT_TABLE, Key),
+    Corrupt = setelement(6, Row, Event#{data := maps:remove(schema_version, Data)}),
+    true = ets:insert(?EVENT_TABLE, Corrupt),
+    Range = es_contract_range:new(0, infinity),
+    ?assertMatch(
+        {error, {corrupted_event, _}}, es_store_ets:fold(Stream, fun collect/3, [], Range)
+    ),
+    ?assertMatch({error, {corrupted_event, _}}, es_store_ets:fold_all(fun collect/3, [], Range)),
+    true = ets:delete(?STREAM_SEQUENCE_TABLE),
+    ?assertError({corrupted_event, _}, es_store_ets:start()),
+    ?assertEqual([Corrupt], ets:lookup(?EVENT_TABLE, Key)).
+
+event(Stream, Sequence, Type) ->
+    Command = es_contract_command_envelope:new(Stream, es_contract_command:new(test, 1, #{})),
+    es_contract_event_envelope:new(Command, Sequence, 0, es_contract_event:new(Type, 2, #{})).
+
+collect(Event, _, Acc) ->
+    [Event | Acc].

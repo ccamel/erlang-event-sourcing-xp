@@ -9,6 +9,7 @@
 ]).
 
 -export_type([
+    version/0,
     aggregate_type/0,
     stream_id/0,
     sequence/0,
@@ -26,6 +27,7 @@
 
 -doc "Aggregate type identifier, specifying which kind of aggregate this snapshot belongs to.".
 -type aggregate_type() :: atom().
+-type version() :: pos_integer().
 
 -doc """
 Aggregate identifier, uniquely identifying an aggregate instance (can be UUID, binary, etc.).

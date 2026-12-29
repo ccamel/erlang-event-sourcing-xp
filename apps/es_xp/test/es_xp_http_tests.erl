@@ -42,13 +42,14 @@ http_api({Port, _Started}) ->
 http_conflict(Port) ->
     Store = es_kernel_app:get_store_context(),
     Stream = {bank_account, <<"123">>},
-    Event = es_kernel_store:new_event(
-        Stream,
-        bank_account,
-        deposited,
+    Command = es_contract_command_envelope:new(
+        Stream, es_contract_command:new(deposit, 1, #{amount => 50})
+    ),
+    Event = es_contract_event_envelope:new(
+        Command,
         2,
         erlang:system_time(millisecond),
-        #{type => deposited, amount => 50}
+        es_contract_event:new(deposited, 1, #{amount => 50})
     ),
     ?assertEqual({ok, 2}, es_kernel_store:append(Store, Stream, 1, [Event])),
     ?assertEqual(

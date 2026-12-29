@@ -3,7 +3,7 @@
 -include_lib("eunit/include/eunit.hrl").
 
 -define(STORE, {es_store_ets, es_store_ets}).
--define(STREAM, {user, <<"file-checkpoint-account">>}).
+-define(STREAM, {?MODULE, <<"file-checkpoint-account">>}).
 
 suite_test_() ->
     Tests = [
@@ -50,7 +50,8 @@ stores_latest_checkpoint_across_restart() ->
     ?assertEqual({ok, 8}, es_projection_checkpoint_file:load_checkpoint(file_projection)).
 
 projection_runner_uses_file_checkpoint_store() ->
-    Event = es_kernel_store:new_event(?STREAM, user, created, 1, erlang:system_time(), #{}),
+    ok = es_kernel_registry:register(?MODULE, #{}),
+    Event = es_projection_fixture:event(?STREAM, 1, created),
     ?assertEqual({ok, 1}, es_kernel_store:append(?STORE, ?STREAM, 0, [Event])),
     {ok, Pid} = es_projection:start_link(
         ?STORE,

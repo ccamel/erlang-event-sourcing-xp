@@ -10,6 +10,12 @@ service is running, they wake immediately after successful kernel-store appends;
 polling remains the recovery path for missed notifications and direct backend
 writes. A continuous consumer requires a checkpoint store configured in its
 options or the `es_projection` application environment.
+
+Both modes filter stored envelopes before resolving their stream's schema.
+Selected events are delivered with current `data`, original headers, metadata
+and global position. If schema lookup or normalization fails, `run_once/3`
+returns `{error, {normalization_failed, StreamId, Sequence, Position, Reason}}`.
+Continuous consumers stop with the same reason without checkpointing the event.
 """.
 
 -behaviour(gen_server).
@@ -51,6 +57,11 @@ options or the `es_projection` application environment.
 -opaque state() :: #state{}.
 -export_type([options/0, state/0]).
 
+-type checkpoint() :: none | {module(), atom()}.
+-type fold_result(Position) ::
+    {ok, es_contract_projection:projection_state(), Position} | {error, term()}.
+-type fold_result() :: fold_result(es_contract_event_store:position() | undefined).
+
 -type options() :: #{
     checkpoint_store => module(),
     start_position => es_contract_event_store:position(),
@@ -76,7 +87,9 @@ when
 run_once(StoreContext, ProjectionModule, Options) ->
     ProjectionState = ProjectionModule:init(),
     StartPosition = maps:get(start_position, Options, ?DEFAULT_START_POSITION),
-    catch_up_once(StoreContext, ProjectionModule, StartPosition, ProjectionState).
+    fold_events(
+        StoreContext, ProjectionModule, StartPosition, {ok, ProjectionState, undefined}, none
+    ).
 
 -doc """
 Starts a managed, persistent projection runner.
@@ -338,129 +351,74 @@ load_next_position(CheckpointStore, ProjectionName, StartPosition) ->
             {error, Reason}
     end.
 
--spec catch_up_once(
+-spec catch_up(state()) -> fold_result().
+catch_up(State) ->
+    fold_events(
+        State#state.store_context,
+        State#state.projection_module,
+        State#state.next_position,
+        {ok, State#state.projection_state, State#state.last_position},
+        {State#state.checkpoint_store, State#state.projection_name}
+    ).
+
+-spec fold_events(
     es_kernel_store:store_context(),
     module(),
     es_contract_event_store:position(),
-    es_contract_projection:projection_state()
-) ->
-    {ok, es_contract_projection:projection_state(), es_contract_event_store:position() | undefined}
-    | {error, term()}.
-catch_up_once(StoreContext, ProjectionModule, StartPosition, ProjectionState) ->
+    {ok, es_contract_projection:projection_state(), es_contract_event_store:position() | undefined},
+    checkpoint()
+) -> fold_result().
+fold_events(StoreContext, ProjectionModule, StartPosition, Acc0, Checkpoint) ->
     Range = es_contract_range:new(StartPosition, infinity),
-    Acc0 = {ok, ProjectionState, undefined},
-    FoldFun = fun(Event, Position, Acc) ->
-        process_once_event(Event, Position, Acc, ProjectionModule)
+    HasFilter = erlang:function_exported(ProjectionModule, event_filter, 1),
+    FoldFun = fun
+        (_Envelope, _Position, {error, _} = Error) ->
+            Error;
+        (Envelope, Position, {ok, ProjectionState, _}) ->
+            case not HasFilter orelse ProjectionModule:event_filter(Envelope) of
+                true ->
+                    deliver(ProjectionModule, Envelope, Position, ProjectionState, Checkpoint);
+                false ->
+                    checkpoint(Position, ProjectionState, Checkpoint)
+            end
     end,
     case es_kernel_store:fold_all(StoreContext, FoldFun, Acc0, Range) of
-        {ok, {ok, FinalProjectionState, LastPosition}} ->
-            {ok, FinalProjectionState, LastPosition};
-        {ok, {error, Reason}} ->
-            {error, Reason};
-        {error, Reason} ->
-            {error, Reason}
+        {ok, Result} -> Result;
+        {error, _} = Error -> Error
     end.
 
--spec process_once_event(
-    es_contract_event:t(),
-    es_contract_event_store:position(),
-    {ok, es_contract_projection:projection_state(), es_contract_event_store:position() | undefined}
-    | {error, term()},
-    module()
-) ->
-    {ok, es_contract_projection:projection_state(), es_contract_event_store:position()}
-    | {error, term()}.
-process_once_event(_Event, _Position, {error, Reason}, _ProjectionModule) ->
-    {error, Reason};
-process_once_event(Event, Position, {ok, ProjectionState, _LastPosition}, ProjectionModule) ->
-    case should_process(ProjectionModule, Event) of
-        true ->
-            case ProjectionModule:handle_event(Event, Position, ProjectionState) of
-                {ok, NewProjectionState} ->
-                    {ok, NewProjectionState, Position};
-                {error, Reason} ->
-                    {error, {handle_event_failed, Position, Reason}}
-            end;
-        false ->
-            {ok, ProjectionState, Position}
-    end.
-
--spec catch_up(state()) -> {ok, ProjectionState, LastPosition} | {error, Reason} when
-    ProjectionState :: es_contract_projection:projection_state(),
-    LastPosition :: es_contract_event_store:position() | undefined,
-    Reason :: term().
-catch_up(#state{next_position = NextPosition} = State) ->
-    Range = es_contract_range:new(NextPosition, infinity),
-    Acc0 = {ok, State#state.projection_state, State#state.last_position},
-    FoldFun = fun(Event, Position, Acc) -> process_event(Event, Position, Acc, State) end,
-    case es_kernel_store:fold_all(State#state.store_context, FoldFun, Acc0, Range) of
-        {ok, {ok, ProjectionState, LastPosition}} ->
-            {ok, ProjectionState, LastPosition};
-        {ok, {error, Reason}} ->
-            {error, Reason};
-        {error, Reason} ->
-            {error, Reason}
-    end.
-
--spec process_event(
-    es_contract_event:t(),
-    es_contract_event_store:position(),
-    {ok, ProjectionState, LastPosition} | {error, Reason},
-    state()
-) ->
-    {ok, NewProjectionState, NewLastPosition} | {error, Reason}
-when
-    ProjectionState :: es_contract_projection:projection_state(),
-    NewProjectionState :: es_contract_projection:projection_state(),
-    LastPosition :: es_contract_event_store:position() | undefined,
-    NewLastPosition :: es_contract_event_store:position(),
-    Reason :: term().
-process_event(_Event, _Position, {error, Reason}, _State) ->
-    {error, Reason};
-process_event(Event, Position, {ok, ProjectionState, _LastPosition}, State) ->
-    case should_process(State#state.projection_module, Event) of
-        true ->
-            handle_projection_event(Event, Position, ProjectionState, State);
-        false ->
-            checkpoint(Position, ProjectionState, State)
-    end.
-
--spec should_process(module(), es_contract_event:t()) -> boolean().
-should_process(ProjectionModule, Event) ->
-    case erlang:function_exported(ProjectionModule, event_filter, 1) of
-        true ->
-            ProjectionModule:event_filter(Event);
-        false ->
-            true
-    end.
-
--spec handle_projection_event(
-    es_contract_event:t(),
+-spec deliver(
+    module(),
+    es_contract_event_envelope:t(),
     es_contract_event_store:position(),
     es_contract_projection:projection_state(),
-    state()
-) ->
-    {ok, es_contract_projection:projection_state(), es_contract_event_store:position()}
-    | {error, term()}.
-handle_projection_event(Event, Position, ProjectionState, State) ->
-    ProjectionModule = State#state.projection_module,
-    case ProjectionModule:handle_event(Event, Position, ProjectionState) of
-        {ok, NewProjectionState} ->
-            checkpoint(Position, NewProjectionState, State);
+    checkpoint()
+) -> fold_result(es_contract_event_store:position()).
+deliver(ProjectionModule, Envelope, Position, ProjectionState, Checkpoint) ->
+    #{headers := #{stream_id := {Type, _} = StreamId, sequence := Sequence}, data := Event} =
+        Envelope,
+    maybe
+        {ok, Schema} ?= es_kernel_registry:event_schema(Type),
+        {ok, Current} ?= es_kernel_event_schema:normalize(Schema, Event),
+        case ProjectionModule:handle_event(Envelope#{data := Current}, Position, ProjectionState) of
+            {ok, NewProjectionState} ->
+                checkpoint(Position, NewProjectionState, Checkpoint);
+            {error, HandlerReason} ->
+                {error, {handle_event_failed, Position, HandlerReason}}
+        end
+    else
         {error, Reason} ->
-            {error, {handle_event_failed, Position, Reason}}
+            {error, {normalization_failed, StreamId, Sequence, Position, Reason}}
     end.
 
 -spec checkpoint(
     es_contract_event_store:position(),
     es_contract_projection:projection_state(),
-    state()
-) ->
-    {ok, es_contract_projection:projection_state(), es_contract_event_store:position()}
-    | {error, term()}.
-checkpoint(Position, ProjectionState, State) ->
-    CheckpointStore = State#state.checkpoint_store,
-    ProjectionName = State#state.projection_name,
+    checkpoint()
+) -> fold_result(es_contract_event_store:position()).
+checkpoint(Position, ProjectionState, none) ->
+    {ok, ProjectionState, Position};
+checkpoint(Position, ProjectionState, {CheckpointStore, ProjectionName}) ->
     case CheckpointStore:store_checkpoint(ProjectionName, Position) of
         ok ->
             {ok, ProjectionState, Position};

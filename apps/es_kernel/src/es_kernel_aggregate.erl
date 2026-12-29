@@ -18,11 +18,12 @@
 -define(SEQUENCE_ZERO, 0).
 -define(INACTIVITY_TIMEOUT, 5000).
 
--type aggregate_state() :: es_contract_aggregate:aggregate_state().
+-type aggregate_state() :: es_contract_aggregate:state().
 
 -record(state, {
     aggregate_type :: es_contract_aggregate:type(),
     domain :: es_contract_domain:descriptor(),
+    schema :: es_kernel_event_schema:t(),
     store :: es_kernel_store:store_context(),
     aggregate_id :: es_contract_aggregate:id(),
     state :: aggregate_state(),
@@ -99,7 +100,7 @@ Options control inactivity timeout, time source, and snapshot interval.
 """.
 -spec init(
     {AggregateType, AggregateId, StoreContext, Opts}
-) -> {ok, state()} when
+) -> {ok, state()} | {stop, term()} when
     AggregateType :: es_contract_aggregate:type(),
     AggregateId :: es_contract_aggregate:id(),
     StoreContext :: es_kernel_store:store_context(),
@@ -108,67 +109,55 @@ Options control inactivity timeout, time source, and snapshot interval.
         now_fun => fun(() -> non_neg_integer()),
         snapshot_interval => non_neg_integer()
     }.
-init({AggregateType, AggId, StoreContext, Opts}) ->
-    Domain =
-        case es_kernel_registry:lookup(AggregateType) of
-            {ok, RegisteredDomain} ->
-                RegisteredDomain;
-            {error, not_found} ->
-                logger:warning(
-                    "No registry entry for aggregate_type ~p, "
-                    "falling back to an Erlang module with the same name",
-                    [AggregateType]
-                ),
-                #{runtime => erlang, module => AggregateType}
-        end,
-
-    {DomainState, Sequence} = load_state(Domain, StoreContext, {AggregateType, AggId}),
-    Timeout = maps:get(timeout, Opts, ?INACTIVITY_TIMEOUT),
-    SnapshotInterval = maps:get(snapshot_interval, Opts, 0),
-    State = replay(
-        #state{
-            aggregate_type = AggregateType,
-            domain = Domain,
-            store = StoreContext,
-            aggregate_id = AggId,
-            state = DomainState,
-            sequence = Sequence,
-            timeout = Timeout,
-            now_fun = maps:get(now_fun, Opts, fun() -> erlang:system_time(millisecond) end),
-            snapshot_interval = SnapshotInterval
-        },
-        1
-    ),
-    case State#state.sequence of
-        0 ->
-            logger:info("Started aggregate ~p with an empty stream", [{AggregateType, AggId}]);
-        ReplayedSequence ->
-            logger:info("Rehydrated aggregate ~p at sequence ~p", [
-                {AggregateType, AggId}, ReplayedSequence
-            ])
-    end,
-    {ok, State#state{timer_ref = install_passivation(Timeout, undefined)}}.
+init({Type, Id, Store, Opts}) ->
+    maybe
+        {ok, Domain} ?= es_kernel_registry:domain(Type),
+        {ok, Schema} = es_kernel_registry:event_schema(Type),
+        {ok, Initial, Sequence} ?= load_state(Domain, Store, {Type, Id}),
+        Timeout = maps:get(timeout, Opts, ?INACTIVITY_TIMEOUT),
+        State = replay(
+            #state{
+                aggregate_type = Type,
+                domain = Domain,
+                schema = Schema,
+                store = Store,
+                aggregate_id = Id,
+                state = Initial,
+                sequence = Sequence,
+                timeout = Timeout,
+                now_fun = maps:get(now_fun, Opts, fun() -> erlang:system_time(millisecond) end),
+                snapshot_interval = maps:get(snapshot_interval, Opts, 0)
+            },
+            1
+        ),
+        logger:info("Rehydrated aggregate ~p at sequence ~p", [{Type, Id}, State#state.sequence]),
+        {ok, State#state{timer_ref = install_passivation(Timeout, undefined)}}
+    else
+        {error, Reason} -> {stop, Reason}
+    end.
 
 -doc "Load the starting domain state and its sequence before replay.".
--spec load_state(Domain, StoreContext, StreamId) -> {State, Sequence} when
-    Domain :: es_contract_domain:descriptor(),
-    StoreContext :: es_kernel_store:store_context(),
-    StreamId :: es_contract_event:stream_id(),
-    State :: aggregate_state(),
-    Sequence :: non_neg_integer().
+-spec load_state(
+    es_contract_domain:descriptor(), es_kernel_store:store_context(), es_contract_stream:id()
+) ->
+    {ok, aggregate_state(), es_contract_aggregate:revision()}
+    | {error, {runtime_failure, es_contract_domain:failure()}}.
 load_state(Domain, StoreContext, StreamId) ->
-    State0 = es_kernel_domain:init(Domain),
     case es_kernel_store:load_latest(StoreContext, StreamId) of
         {ok, #{state := SnapshotState, sequence := SnapshotSeq}} ->
-            {SnapshotState, SnapshotSeq};
+            {ok, SnapshotState, SnapshotSeq};
         {error, not_found} ->
-            {State0, ?SEQUENCE_ZERO}
+            case es_kernel_domain:init(Domain) of
+                {ok, Initial} -> {ok, Initial, ?SEQUENCE_ZERO};
+                {error, Failure} -> {error, {runtime_failure, Failure}}
+            end
     end.
 
 -spec replay(state(), pos_integer()) -> state().
 replay(
     #state{
         domain = Domain,
+        schema = Schema,
         store = Store,
         aggregate_type = Type,
         aggregate_id = Id,
@@ -178,11 +167,16 @@ replay(
     } = State,
     From
 ) ->
-    Fold = fun(#{payload := Payload} = Event, Seq, {Acc, LastSeq, Seen}) ->
-        Ids = remember_command(Event, Seen),
+    Fold = fun(#{headers := #{command_id := CommandId}, data := Event}, Seq, {Acc, LastSeq, Seen}) ->
+        Ids = Seen#{CommandId => true},
         case Seq > Sequence of
-            true -> {es_kernel_domain:apply_event(Domain, Payload, Acc), Seq, Ids};
-            false -> {Acc, LastSeq, Ids}
+            true ->
+                case es_kernel_event_schema:normalize(Schema, Event) of
+                    {ok, Current} -> {evolve(Domain, Current, Acc), Seq, Ids};
+                    {error, Cause} -> error({normalization_failed, {Type, Id}, Seq, Cause})
+                end;
+            false ->
+                {Acc, LastSeq, Ids}
         end
     end,
     case
@@ -200,12 +194,11 @@ replay(
             erlang:error(Reason)
     end.
 
--spec remember_command(es_contract_event:t(), Ids) -> Ids when
-    Ids :: #{es_contract_command_envelope:id() => true}.
-remember_command(Event, Seen) ->
-    case es_contract_event:command_id(Event) of
-        undefined -> Seen;
-        Id -> Seen#{Id => true}
+%% Never install a partial replay or continue from stale state after a committed append.
+evolve(Domain, Event, State) ->
+    case es_kernel_domain:apply_event(Domain, Event, State) of
+        {ok, NewState} -> NewState;
+        {error, Failure} -> error({runtime_failure, Failure})
     end.
 
 -doc """
@@ -215,10 +208,12 @@ Processes the command, updates state and sequence if needed, and
 returns `ok` or `{error, Reason}` to the caller.
 """.
 -spec handle_call(es_contract_command_envelope:t(), gen_server:from(), state()) ->
-    {reply, ok, state()} | {reply, {error, term()}, State :: state()}.
+    {reply, ok | {error, term()}, state()} | {stop, normal, {error, term()}, state()}.
 handle_call(Envelope, _From, State) ->
-    {Result, NewState} = dispatch_command(Envelope, State),
-    {reply, Result, NewState}.
+    case dispatch_command(Envelope, State) of
+        {stop, Failure} -> {stop, normal, {error, {runtime_failure, Failure}}, State};
+        {Result, NewState} -> {reply, Result, NewState}
+    end.
 
 -doc """
 Handles asynchronous commands sent to the aggregate.
@@ -226,12 +221,14 @@ Handles asynchronous commands sent to the aggregate.
 Processes the command and updates state and sequence if needed without
 replying to the caller.
 """.
--spec handle_cast(term(), state()) -> {noreply, state()}.
+-spec handle_cast(term(), state()) -> {noreply, state()} | {stop, normal, state()}.
 handle_cast(Envelope, State) ->
     case es_contract_command_envelope:validate(Envelope) of
         ok ->
-            {_Result, NewState} = dispatch_command(Envelope, State),
-            {noreply, NewState};
+            case dispatch_command(Envelope, State) of
+                {stop, _} -> {stop, normal, State};
+                {_, NewState} -> {noreply, NewState}
+            end;
         {error, _} ->
             {noreply, State}
     end.
@@ -270,8 +267,10 @@ install_passivation(Timeout, TimerRef) ->
         end,
     erlang:send_after(Timeout, self(), passivate).
 
--spec dispatch_command(es_contract_command_envelope:t(), state()) ->
-    {ok | {error, term()}, state()}.
+-type command_result() ::
+    {ok | {error, term()}, state()} | {stop, es_contract_domain:failure()}.
+
+-spec dispatch_command(es_contract_command_envelope:t(), state()) -> command_result().
 dispatch_command(Envelope, State) ->
     Timer = install_passivation(State#state.timeout, State#state.timer_ref),
     case process_command(Envelope, State#state{timer_ref = Timer}) of
@@ -283,8 +282,7 @@ dispatch_command(Envelope, State) ->
             Succeeded
     end.
 
--spec process_command(es_contract_command_envelope:t(), state()) ->
-    {ok | {error, term()}, state()}.
+-spec process_command(es_contract_command_envelope:t(), state()) -> command_result().
 process_command(
     #{headers := #{aggregate := Target, id := CommandId} = Headers} = Envelope,
     #state{aggregate_type = Type, aggregate_id = Id, command_ids = Ids, sequence = Revision} = State
@@ -303,22 +301,22 @@ process_command(
     end.
 
 -spec decide(es_contract_command_envelope:t(), es_contract_command_envelope:id(), state()) ->
-    {ok | {error, term()}, state()}.
+    command_result().
 decide(
     #{data := Command} = Envelope,
     CommandId,
     #state{domain = Domain, state = DomainState, sequence = Sequence, command_ids = Seen} = State
 ) ->
     case es_kernel_domain:handle_command(Domain, Command, DomainState) of
-        {ok, []} ->
+        {ok, {accepted, []}} ->
             {ok, State};
-        {ok, Payloads} when is_list(Payloads) ->
-            case persist_events(Payloads, Envelope, State) of
+        {ok, {accepted, Events}} when is_list(Events) ->
+            case persist_events(Events, Envelope, State) of
                 {ok, NewSequence} ->
                     NewDomainState = lists:foldl(
-                        fun(Payload, Acc) -> es_kernel_domain:apply_event(Domain, Payload, Acc) end,
+                        fun(Event, Acc) -> evolve(Domain, Event, Acc) end,
                         DomainState,
-                        Payloads
+                        Events
                     ),
                     NewState = State#state{
                         state = NewDomainState,
@@ -336,8 +334,11 @@ decide(
                 {error, _} = Error ->
                     {Error, State}
             end;
-        {error, _} = Error ->
-            check_rejected_command(CommandId, Error, State)
+        {ok, {rejected, Reason}} ->
+            check_rejected_command(CommandId, {error, Reason}, State);
+        {error, Failure} ->
+            %% A runtime may have lost isolation. Never reuse its prior state.
+            {stop, Failure}
     end.
 
 -spec check_rejected_command(es_contract_command_envelope:id(), {error, term()}, state()) ->
@@ -348,8 +349,8 @@ check_rejected_command(
     #state{store = Store, aggregate_type = Type, aggregate_id = Id, sequence = Sequence} = State
 ) ->
     %% A stale aggregate can reject a command that another writer already committed.
-    Find = fun(Event, _, Found) ->
-        Found orelse es_contract_event:command_id(Event) =:= CommandId
+    Find = fun(#{headers := #{command_id := Seen}}, _, Found) ->
+        Found orelse Seen =:= CommandId
     end,
     From = Sequence + 1,
     case
@@ -360,34 +361,35 @@ check_rejected_command(
         {error, _} = Error -> {Error, State}
     end.
 
--spec persist_events([es_contract_event:payload()], es_contract_command_envelope:t(), state()) ->
-    {ok, es_contract_event:sequence()} | {error, term()}.
+-spec persist_events([es_contract_event:t()], es_contract_command_envelope:t(), state()) ->
+    {ok, es_contract_aggregate:revision()} | {error, term()}.
 persist_events(
-    PayloadEvents,
+    Events,
     #{headers := #{aggregate := StreamId}} = Envelope,
-    #state{domain = Domain, store = StoreContext, sequence = Sequence0, now_fun = NowFun}
+    #state{schema = Schema, store = Store, sequence = Revision, now_fun = NowFun}
 ) ->
-    {Events, _} =
-        lists:mapfoldl(
-            fun(PayloadEvent, SequenceN) ->
-                Now = NowFun(),
-                SequenceN1 = SequenceN + 1,
-                EventType = es_kernel_domain:event_type(Domain, PayloadEvent),
-                Event = es_contract_event:from_command(
-                    Envelope, EventType, SequenceN1, Now, PayloadEvent
-                ),
-                {Event, SequenceN1}
-            end,
-            Sequence0,
-            PayloadEvents
-        ),
-    lists:foreach(
-        fun(Event) ->
-            logger:info("Persisting Event: ~p", [Event])
-        end,
-        Events
-    ),
-    es_kernel_store:append(StoreContext, StreamId, Sequence0, Events).
+    case validate_emissions(Schema, Events) of
+        ok ->
+            RecordedAt = NowFun(),
+            {Batch, _} = lists:mapfoldl(
+                fun(Event, Seq) ->
+                    {es_contract_event_envelope:new(Envelope, Seq, RecordedAt, Event), Seq + 1}
+                end,
+                Revision + 1,
+                Events
+            ),
+            es_kernel_store:append(Store, StreamId, Revision, Batch);
+        {error, Reason} ->
+            {error, {invalid_emission, Reason}}
+    end.
+
+validate_emissions(_, []) ->
+    ok;
+validate_emissions(Schema, [Event | Rest]) ->
+    maybe
+        ok ?= es_kernel_event_schema:validate(Schema, Event),
+        validate_emissions(Schema, Rest)
+    end.
 
 -doc """
 Saves a snapshot when a snapshot interval is configured and the current

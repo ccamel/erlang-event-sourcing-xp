@@ -39,7 +39,7 @@ store(#{stream_id := StreamId} = Snapshot) ->
     ets:insert(?TABLE, {StreamId, Snapshot}),
     ok.
 
--spec load_latest(es_contract_event:stream_id()) ->
+-spec load_latest(es_contract_stream:id()) ->
     {ok, es_contract_snapshot:t()} | {error, not_found}.
 load_latest(StreamId) ->
     case ets:lookup(?TABLE, StreamId) of

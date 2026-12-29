@@ -20,7 +20,7 @@ suite_test_() ->
     BaseTests =
         [
             {"persist_single_event", fun persist_single_event/1},
-            {"replay_legacy_event_id", fun replay_legacy_event_id/1},
+            {"raw_history_and_legacy_rejection", fun raw_history_and_legacy_rejection/1},
             {"persist_2_streams_event", fun persist_2_streams_event/1},
             {"fold_all_events", fun fold_all_events/1},
             {"fold_all_range", fun fold_all_range/1},
@@ -44,7 +44,7 @@ suite_test_() ->
     CompositeTests = [
         {"composite_store_supports_mixed_backends", fun composite_store_supports_mixed_backends/0},
         {"file_journal_validation", fun file_journal_validation/0},
-        {"file_legacy_log_migration", fun file_legacy_log_migration/0},
+        {"file_rejects_legacy_log", fun file_rejects_legacy_log/0},
         {"file_store_application_lifecycle", fun file_store_application_lifecycle/0},
         {"file_store_application_rejects_invalid_root",
             fun file_store_application_rejects_invalid_root/0}
@@ -130,15 +130,20 @@ stop_store({EventStore, SnapshotStore}) ->
             EventStore:stop()
     end.
 
+event(Stream, Type, Sequence, Timestamp, Payload) ->
+    Command = es_contract_command_envelope:new(Stream, es_contract_command:new(record, 1, Payload)),
+    es_contract_event_envelope:new(
+        Command, Sequence, Timestamp, es_contract_event:new(Type, 1, Payload)
+    ).
+
 %%% Test cases
 
 persist_single_event(Store) ->
     start_store(Store),
     Timestamp = erlang:system_time(),
     Event =
-        es_kernel_store:new_event(
+        event(
             ?STREAM_A,
-            user,
             user_registered,
             1,
             Timestamp,
@@ -154,16 +159,28 @@ persist_single_event(Store) ->
     ),
     stop_store(Store).
 
-replay_legacy_event_id(Store) ->
+raw_history_and_legacy_rejection(Store) ->
     start_store(Store),
-    #{id := Id} = Event = es_kernel_store:new_event(?STREAM_A, user, created, 1, 1, #{}),
-    LegacyEvent = maps:remove(id, Event#{event_id => Id}),
-    ?assertEqual({ok, 1}, es_kernel_store:append(Store, ?STREAM_A, 0, [LegacyEvent])),
+    Command = es_contract_command_envelope:new(?STREAM_A, es_contract_command:new(record, 1, #{})),
+    History = [
+        es_contract_event_envelope:new(Command, V, 11, es_contract_event:new(created, V, {fact, V}))
+     || V <- [1, 2, 3]
+    ],
+    ?assertEqual({ok, 3}, es_kernel_store:append(Store, ?STREAM_A, 0, History)),
+    {Backend, _} = Store,
+    Legacy = #{
+        stream_id => ?STREAM_A,
+        sequence => 4,
+        type => created,
+        event_id => <<0:128>>,
+        payload => #{}
+    },
+    ?assertEqual({error, invalid_event_envelope}, Backend:append(?STREAM_A, 3, [Legacy])),
     ?assertEqual(
-        [Event],
+        History,
         es_kernel_store:retrieve_events(Store, ?STREAM_A, es_contract_range:new(0, infinity))
     ),
-    ?assertEqual([Event], all_events(Store)),
+    ?assertEqual(History, all_events(Store)),
     stop_store(Store).
 
 persist_2_streams_event(Store) ->
@@ -172,9 +189,8 @@ persist_2_streams_event(Store) ->
 
     EventStreamA =
         [
-            es_kernel_store:new_event(
+            event(
                 ?STREAM_A,
-                user,
                 user_registered,
                 1,
                 Timestamp,
@@ -183,9 +199,8 @@ persist_2_streams_event(Store) ->
         ],
     EventStreamB =
         [
-            es_kernel_store:new_event(
+            event(
                 ?STREAM_B,
-                user,
                 user_registered,
                 1,
                 Timestamp,
@@ -213,14 +228,14 @@ persist_2_streams_event(Store) ->
 fold_all_events(Store) ->
     start_store(Store),
     Timestamp = erlang:system_time(),
-    EventA1 = es_kernel_store:new_event(
-        ?STREAM_A, user, user_registered, 1, Timestamp, {"John Doe"}
+    EventA1 = event(
+        ?STREAM_A, user_registered, 1, Timestamp, {"John Doe"}
     ),
-    EventB1 = es_kernel_store:new_event(
-        ?STREAM_B, user, user_registered, 1, Timestamp, {"Jane Doe"}
+    EventB1 = event(
+        ?STREAM_B, user_registered, 1, Timestamp, {"Jane Doe"}
     ),
-    EventA2 = es_kernel_store:new_event(
-        ?STREAM_A, user, user_updated, 2, Timestamp, {"John Smith"}
+    EventA2 = event(
+        ?STREAM_A, user_updated, 2, Timestamp, {"John Smith"}
     ),
 
     ?assertEqual({ok, 1}, es_kernel_store:append(Store, ?STREAM_A, 0, [EventA1])),
@@ -238,14 +253,14 @@ fold_all_events(Store) ->
 fold_all_range(Store) ->
     start_store(Store),
     Timestamp = erlang:system_time(),
-    EventA1 = es_kernel_store:new_event(
-        ?STREAM_A, user, user_registered, 1, Timestamp, {"John Doe"}
+    EventA1 = event(
+        ?STREAM_A, user_registered, 1, Timestamp, {"John Doe"}
     ),
-    EventB1 = es_kernel_store:new_event(
-        ?STREAM_B, user, user_registered, 1, Timestamp, {"Jane Doe"}
+    EventB1 = event(
+        ?STREAM_B, user_registered, 1, Timestamp, {"Jane Doe"}
     ),
-    EventA2 = es_kernel_store:new_event(
-        ?STREAM_A, user, user_updated, 2, Timestamp, {"John Smith"}
+    EventA2 = event(
+        ?STREAM_A, user_updated, 2, Timestamp, {"John Smith"}
     ),
 
     ?assertEqual({ok, 1}, es_kernel_store:append(Store, ?STREAM_A, 0, [EventA1])),
@@ -264,23 +279,21 @@ fetch_streams_event(Store) ->
     Timestamp = erlang:system_time(),
     Events =
         [
-            es_kernel_store:new_event(
+            event(
                 ?STREAM_A,
-                user,
                 user_registered,
                 1,
                 Timestamp,
                 {"Jon Doe"}
             ),
-            es_kernel_store:new_event(
+            event(
                 ?STREAM_A,
-                user,
                 user_updated,
                 2,
                 Timestamp,
                 {"John Doe"}
             ),
-            es_kernel_store:new_event(?STREAM_A, user, user_deleted, 3, Timestamp, {})
+            event(?STREAM_A, user_deleted, 3, Timestamp, {})
         ],
 
     ?assertEqual({ok, 3}, es_kernel_store:append(Store, ?STREAM_A, 0, Events)),
@@ -342,9 +355,8 @@ wrong_stream_id(Store) ->
     ?assertMatch(ok, start_store(Store)),
     Timestamp = erlang:system_time(),
     Event =
-        es_kernel_store:new_event(
+        event(
             ?STREAM_A,
-            user,
             user_registered,
             1,
             Timestamp,
@@ -379,9 +391,8 @@ append_conflicts_and_duplicate_batch_atomicity(Store) ->
     ?assertEqual(ok, start_store(Store)),
     Timestamp = erlang:system_time(),
     Event =
-        es_kernel_store:new_event(
+        event(
             ?STREAM_A,
-            user,
             user_registered,
             1,
             Timestamp,
@@ -399,11 +410,11 @@ append_conflicts_and_duplicate_batch_atomicity(Store) ->
             Store, ?STREAM_A, es_contract_range:new(0, infinity)
         )
     ),
-    EventB1 = es_kernel_store:new_event(
-        ?STREAM_B, user, user_registered, 1, Timestamp, {"Jon Doe"}
+    EventB1 = event(
+        ?STREAM_B, user_registered, 1, Timestamp, {"Jon Doe"}
     ),
-    EventB2 = es_kernel_store:new_event(
-        ?STREAM_B, user, user_updated, 2, Timestamp, {"John Doe"}
+    EventB2 = event(
+        ?STREAM_B, user_updated, 2, Timestamp, {"John Doe"}
     ),
     ?assertEqual(
         {error, duplicate_event},
@@ -422,8 +433,8 @@ two_writer_conflict_and_batch_atomicity(Store) ->
     ?assertEqual(ok, start_store(Store)),
     Stream = {user, <<"race-", (integer_to_binary(erlang:unique_integer([positive])))/binary>>},
     Timestamp = erlang:system_time(),
-    EventA = es_kernel_store:new_event(Stream, user, writer_a, 1, Timestamp, #{writer => a}),
-    EventB = es_kernel_store:new_event(Stream, user, writer_b, 1, Timestamp, #{writer => b}),
+    EventA = event(Stream, writer_a, 1, Timestamp, #{writer => a}),
+    EventB = event(Stream, writer_b, 1, Timestamp, #{writer => b}),
     Results = append_concurrently(Store, Stream, EventA, EventB),
     ?assertEqual(2, length(Results)),
     ?assertEqual(1, length([ok || {ok, 1} <- Results])),
@@ -441,12 +452,12 @@ two_writer_conflict_and_batch_atomicity(Store) ->
     ?assert(lists:member(Winner, [EventA, EventB])),
     ?assertEqual([Winner], all_events(Store)),
 
-    Event2 = es_kernel_store:new_event(Stream, user, writer_next, 2, Timestamp, #{}),
+    Event2 = event(Stream, writer_next, 2, Timestamp, #{}),
     ?assertEqual({ok, 2}, es_kernel_store:append(Store, Stream, 1, [Event2])),
 
     InvalidEvents = [
-        es_kernel_store:new_event(Stream, user, invalid, 3, Timestamp, #{}),
-        es_kernel_store:new_event(Stream, user, invalid, 5, Timestamp, #{})
+        event(Stream, invalid, 3, Timestamp, #{}),
+        event(Stream, invalid, 5, Timestamp, #{})
     ],
     ?assertEqual(
         {error, invalid_sequence},
@@ -457,7 +468,7 @@ two_writer_conflict_and_batch_atomicity(Store) ->
         es_kernel_store:append(Store, Stream, -1, [])
     ),
     ?assertEqual(
-        {error, invalid_sequence},
+        {error, invalid_event_envelope},
         es_kernel_store:append(Store, Stream, 2, [#{stream_id => Stream}])
     ),
     ?assertEqual(
@@ -544,9 +555,8 @@ composite_store_supports_mixed_backends() ->
 
     Timestamp = erlang:system_time(),
     Event =
-        es_kernel_store:new_event(
+        event(
             ?STREAM_A,
-            user,
             user_registered,
             1,
             Timestamp,
@@ -709,63 +719,35 @@ file_journal_validation() ->
     JournalPath = filename:join(Root, "event_log.dat"),
     ok = filelib:ensure_dir(JournalPath),
     ok = file:write_file(JournalPath, io_lib:format("~0p.~n", [invalid_journal_entry])),
-    ?assertEqual({error, invalid_journal}, es_store_file:start()),
-    Event = #{stream_id => ?STREAM_A, sequence => 1},
+    ?assertEqual({error, {corrupted_event, invalid_journal}}, es_store_file:start()),
+    Event = event(?STREAM_A, created, 1, 1, #{}),
     ok = file:write_file(JournalPath, io_lib:format("~0p.~n~0p.~n", [{0, Event}, {0, Event}])),
-    ?assertEqual({error, invalid_journal}, es_store_file:start()),
+    ?assertEqual({error, {corrupted_event, invalid_journal}}, es_store_file:start()),
     ok = file:write_file(JournalPath, <<>>),
     ?assertEqual(ok, es_store_file:start()),
     ?assertEqual({ok, 0}, es_store_file:append(?STREAM_A, 0, [])).
 
-file_legacy_log_migration() ->
+file_rejects_legacy_log() ->
     {ok, Root} = application:get_env(es_store_file, root_dir),
     Path = filename:join([Root, "events", "user_legacy.log"]),
     ok = filelib:ensure_dir(Path),
     Stream = {user, <<"legacy">>},
-    First = maps:remove(id, es_kernel_store:new_event(Stream, user, created, 1, 1, #{})),
-    Second = (es_kernel_store:new_event(Stream, user, updated, 2, 2, #{}))#{
-        id := binary:copy(<<255>>, 16)
-    },
-    ok = file:write_file(Path, io_lib:format("~0p.~n", [First])),
+    First = #{stream_id => Stream, sequence => 1, type => created, payload => #{}},
+    Log = iolist_to_binary(io_lib:format("~0p.~n", [First])),
+    ok = file:write_file(Path, Log),
     IndexPath = filename:join(Root, "global_index.dat"),
-    %% Reject a split log without its index rather than silently ignoring its events.
-    ?assertEqual({error, legacy_migration_required}, es_store_file:start()),
-    ?assertEqual(
-        {error, legacy_migration_required},
-        es_store_file:fold(
-            Stream, fun(_Event, _Seq, Acc) -> Acc end, ok, es_contract_range:new(0, infinity)
-        )
-    ),
-    %% Refuse an incomplete legacy index rather than losing its stream event.
-    ok = file:write_file(IndexPath, <<>>),
-    ?assertEqual({error, legacy_migration_required}, es_store_file:start()),
+    Error = {error, {corrupted_event, legacy_split_journal}},
+    ?assertEqual(Error, es_store_file:start()),
+    Range = es_contract_range:new(0, infinity),
+    ?assertEqual(Error, es_store_file:fold(Stream, fun(_, _, Acc) -> Acc end, ok, Range)),
+    %% Even a complete split index must not trigger an implicit import.
+    Index = iolist_to_binary(io_lib:format("~0p.~n", [{0, Path, {Stream, 1}}])),
+    ok = file:write_file(IndexPath, Index),
+    ?assertEqual(Error, es_store_file:start()),
+    ?assertEqual(Error, es_store_file:append(Stream, 1, [event(Stream, updated, 2, 2, #{})])),
     ?assertEqual({error, enoent}, file:read_file(filename:join(Root, "event_log.dat"))),
-    ok = file:write_file(
-        IndexPath,
-        io_lib:format("~0p.~n", [{0, Path, es_contract_event:key(First)}])
-    ),
-    ?assertEqual(ok, es_store_file:start()),
-    ?assertEqual({ok, 2}, es_store_file:append(Stream, 1, [Second])),
-    ?assertEqual(ok, es_store_file:stop()),
-    ?assertEqual(ok, es_store_file:start()),
-    ?assertEqual(
-        {ok, [First, Second]},
-        es_store_file:fold(
-            Stream,
-            fun(Event, _Seq, Acc) -> Acc ++ [Event] end,
-            [],
-            es_contract_range:new(0, infinity)
-        )
-    ),
-    ?assertEqual(
-        {ok, [{0, First}, {1, Second}]},
-        es_store_file:fold_all(
-            fun(Event, Position, Acc) -> Acc ++ [{Position, Event}] end,
-            [],
-            es_contract_range:new(0, infinity)
-        )
-    ),
-    ?assertEqual({ok, [First]}, file:consult(Path)).
+    ?assertEqual({ok, Log}, file:read_file(Path)),
+    ?assertEqual({ok, Index}, file:read_file(IndexPath)).
 
 file_store_application_lifecycle() ->
     {ok, Started} = application:ensure_all_started(es_contract),

@@ -55,10 +55,10 @@ stored version; the version comparison belongs inside the backend transaction.
 -callback append(StreamId, ExpectedSequence, Events) ->
     {ok, NewSequence} | {error, Reason}
 when
-    StreamId :: es_contract_event:stream_id(),
-    ExpectedSequence :: es_contract_event:sequence(),
-    Events :: [es_contract_event:t()],
-    NewSequence :: es_contract_event:sequence(),
+    StreamId :: es_contract_stream:id(),
+    ExpectedSequence :: es_contract_aggregate:revision(),
+    Events :: [es_contract_event_envelope:t()],
+    NewSequence :: es_contract_aggregate:revision(),
     Reason :: term().
 -doc """
 Retrieves events from a single stream and folds them into an accumulator.
@@ -85,11 +85,11 @@ Exceptions SHOULD be reserved for programmer errors or unrecoverable failures.
 -callback fold(StreamId, FoldFun, Acc0, Range) ->
     {ok, Acc1} | {error, Reason}
 when
-    StreamId :: es_contract_event:stream_id(),
+    StreamId :: es_contract_stream:id(),
     FoldFun :: fun(
         (
-            Event :: es_contract_event:t(),
-            Sequence :: es_contract_event:sequence(),
+            Event :: es_contract_event_envelope:t(),
+            Sequence :: es_contract_stream:sequence(),
             AccIn
         ) -> AccOut
     ),
@@ -132,7 +132,7 @@ Exceptions SHOULD be reserved for programmer errors or unrecoverable failures.
 when
     FoldFun :: fun(
         (
-            Event :: es_contract_event:t(),
+            Event :: es_contract_event_envelope:t(),
             Position :: position(),
             AccIn
         ) -> AccOut
@@ -147,42 +147,31 @@ when
 
 -doc "Validate a batch before the backend's atomic expected-sequence check.".
 -spec validate_append(
-    es_contract_event:stream_id(), es_contract_event:sequence(), [es_contract_event:t()]
-) -> ok | {error, atom()}.
-validate_append(StreamId, ExpectedSequence, Events) when
-    is_integer(ExpectedSequence), ExpectedSequence >= 0, is_list(Events)
+    es_contract_stream:id(),
+    es_contract_aggregate:revision(),
+    [es_contract_event_envelope:t()]
+) ->
+    ok
+    | {error,
+        invalid_expected_sequence | invalid_sequence | duplicate_event | invalid_event_envelope}.
+validate_append(StreamId, Expected, Events) when
+    is_integer(Expected), Expected >= 0, is_list(Events)
 ->
-    case validate_streams(Events, StreamId) of
-        ok ->
-            Keys = [es_contract_event:key(Event) || Event <- Events],
-            case length(Keys) =:= length(lists:usort(Keys)) of
-                true -> validate_sequences(Events, ExpectedSequence + 1);
-                false -> {error, duplicate_event}
-            end;
-        {error, _} = Error ->
-            Error
-    end;
-validate_append(_StreamId, _ExpectedSequence, _Events) ->
+    validate_events(Events, StreamId, Expected + 1, Expected);
+validate_append(_, _, _) ->
     {error, invalid_expected_sequence}.
 
--spec validate_streams([es_contract_event:t()], es_contract_event:stream_id()) ->
-    ok | {error, invalid_sequence}.
-validate_streams([], _StreamId) ->
+validate_events([], _, _, _) ->
     ok;
-validate_streams([#{stream_id := StreamId, sequence := Sequence} | Rest], StreamId) when
-    is_integer(Sequence), Sequence > 0
-->
-    validate_streams(Rest, StreamId);
-validate_streams([#{stream_id := OtherStreamId} | _], StreamId) when OtherStreamId =/= StreamId ->
-    error({badarg, OtherStreamId});
-validate_streams(_Events, _StreamId) ->
-    {error, invalid_sequence}.
-
--spec validate_sequences([es_contract_event:t()], non_neg_integer()) ->
-    ok | {error, invalid_sequence}.
-validate_sequences([], _NextSequence) ->
-    ok;
-validate_sequences([#{sequence := NextSequence} | Rest], NextSequence) ->
-    validate_sequences(Rest, NextSequence + 1);
-validate_sequences(_Events, _NextSequence) ->
-    {error, invalid_sequence}.
+validate_events([Event | Rest], StreamId, Next, Expected) ->
+    case es_contract_event_envelope:validate(Event) of
+        ok ->
+            case es_contract_event_envelope:key(Event) of
+                {StreamId, Next} -> validate_events(Rest, StreamId, Next + 1, Expected);
+                {StreamId, Seq} when Seq > Expected, Seq < Next -> {error, duplicate_event};
+                {StreamId, _} -> {error, invalid_sequence};
+                {Other, _} -> error({badarg, Other})
+            end;
+        {error, _} ->
+            {error, invalid_event_envelope}
+    end.

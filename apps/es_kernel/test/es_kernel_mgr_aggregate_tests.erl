@@ -3,7 +3,7 @@
 -include_lib("eunit/include/eunit.hrl").
 
 -behaviour(es_contract_aggregate).
--export([init/0, handle_command/2, event_type/1, apply_event/2]).
+-export([init/0, handle_command/2, apply_event/2]).
 
 suite_test_() ->
     TestCases =
@@ -24,7 +24,7 @@ setup() ->
     application:set_env(es_kernel, snapshot_store, es_store_ets),
     %% Register aggregate type mapping for tests
     es_kernel_registry:register(
-        bank_account, #{runtime => erlang, module => bank_account_aggregate}
+        bank_account, #{domain => #{runtime => erlang, module => bank_account_aggregate}}
     ),
 
     StoreContext = es_kernel_app:get_store_context(),
@@ -98,8 +98,8 @@ cmd(Type, Id, Payload) ->
 -define(assertState(Pid, Id, ExpectedState, ExpectedSeq), begin
     StoreCtx = es_kernel_app:get_store_context(),
     ?assertMatch(
-        {state, bank_account, #{runtime := erlang, module := bank_account_aggregate}, StoreCtx, Id,
-            ExpectedState, ExpectedSeq, _, _, _, _, _},
+        {state, bank_account, #{runtime := erlang, module := bank_account_aggregate}, _, StoreCtx,
+            Id, ExpectedState, ExpectedSeq, _, _, _, _, _},
         sys:get_state(Pid)
     )
 end).
@@ -131,16 +131,15 @@ aggregate_behaviour() ->
 %% Record exactly what a native decision received, without filtering any fields.
 init() -> empty.
 
-handle_command(#{type := capture} = Message, empty) -> {ok, [Message]}.
-
-event_type(_) -> captured.
+handle_command(#{type := capture} = Message, empty) ->
+    {accepted, [es_contract_event:new(captured, 1, Message)]}.
 
 apply_event(Message, _) -> Message.
 
 native_command_boundary() ->
     Pid = start_mgr(5000),
     Type = native_command_capture,
-    ok = es_kernel_registry:register(Type, #{runtime => erlang, module => ?MODULE}),
+    ok = es_kernel_registry:register(Type, #{domain => #{runtime => erlang, module => ?MODULE}}),
     Target = {Type, make_ref()},
     Data = #{type => capture, schema_version => 7, payload => #{aggregate => business_data}},
     Headers = #{aggregate => Target, id => <<42:128>>, expected_revision => 0},
@@ -156,7 +155,7 @@ native_command_boundary() ->
         [Event] = es_kernel_store:retrieve_events(
             es_kernel_app:get_store_context(), Target, es_contract_range:new(1, infinity)
         ),
-        ?assertEqual(Data, maps:get(payload, Event)),
+        ?assertMatch(#{data := #{type := captured, schema_version := 1, payload := Data}}, Event),
         ?assertEqual(Metadata, maps:get(metadata, Event)),
         ?assertMatch(#{headers := #{command_id := <<42:128>>}}, Event)
     after

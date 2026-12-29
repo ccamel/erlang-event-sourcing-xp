@@ -10,8 +10,13 @@
 -define(SNAPSHOT_TABLE_NAME_KEY, {es_store_mnesia, snapshot_table_name}).
 -define(POSITION_COUNTER_TABLE_NAME_KEY, {es_store_mnesia, position_counter_table_name}).
 
-table_name_cache_test_() ->
-    {foreach, fun setup/0, fun teardown/1, [fun table_name_cache/0]}.
+store_test_() ->
+    {foreach, fun setup/0, fun teardown/1, [
+        fun table_name_cache/0,
+        fun exact_stream_keys/0,
+        fun reject_legacy_table/0,
+        fun reject_corrupted_event/0
+    ]}.
 
 setup() ->
     mnesia:start(),
@@ -44,3 +49,60 @@ table_name_cache() ->
         ?POSITION_COUNTER_TABLE,
         persistent_term:get(?POSITION_COUNTER_TABLE_NAME_KEY)
     ).
+
+exact_stream_keys() ->
+    Streams = [{user, 1}, {user, 1.0}, {user, '_'}, {user, #{a => 1}}, {user, #{a => 1, b => 2}}],
+    Events = [{Stream, event(Stream)} || Stream <- Streams],
+    lists:foreach(
+        fun({Stream, Event}) ->
+            ?assertEqual({ok, 1}, es_store_mnesia:append(Stream, 0, [Event]))
+        end,
+        Events
+    ),
+    ok = es_store_mnesia:stop(),
+    ok = es_store_mnesia:start(),
+    Range = es_contract_range:new(0, infinity),
+    lists:foreach(
+        fun({Stream, Event}) ->
+            ?assertEqual({ok, [Event]}, es_store_mnesia:fold(Stream, fun collect/3, [], Range))
+        end,
+        Events
+    ).
+
+reject_legacy_table() ->
+    Stream = {user, <<"legacy">>},
+    Key = {Stream, 1},
+    Legacy = #{stream_id => Stream, sequence => 1, event_id => <<1:128>>, payload => #{}},
+    Row = {event_record, Key, Stream, 1, 0, Legacy},
+    {atomic, ok} = mnesia:delete_table(?EVENT_TABLE),
+    {atomic, ok} = mnesia:create_table(?EVENT_TABLE, [
+        {attributes, [key, stream_id, sequence, position, event]},
+        {record_name, event_record},
+        {type, ordered_set}
+    ]),
+    ok = mnesia:dirty_write(?EVENT_TABLE, Row),
+    ?assertError({incompatible_journal, ?EVENT_TABLE}, es_store_mnesia:start()),
+    ?assertEqual([Row], mnesia:dirty_read(?EVENT_TABLE, Key)).
+
+reject_corrupted_event() ->
+    Stream = {user, <<"corrupt">>},
+    #{data := Data} = Event = event(Stream),
+    Key = es_contract_event_envelope:key(Event),
+    {ok, 1} = es_store_mnesia:append(Stream, 0, [Event]),
+    [Row] = mnesia:dirty_read(?EVENT_TABLE, Key),
+    Corrupt = setelement(6, Row, Event#{data := maps:remove(schema_version, Data)}),
+    ok = mnesia:dirty_write(?EVENT_TABLE, Corrupt),
+    Range = es_contract_range:new(0, infinity),
+    ?assertMatch(
+        {error, {corrupted_event, _}}, es_store_mnesia:fold(Stream, fun collect/3, [], Range)
+    ),
+    ?assertMatch({error, {corrupted_event, _}}, es_store_mnesia:fold_all(fun collect/3, [], Range)),
+    ?assertMatch({error, {corrupted_event, _}}, es_store_mnesia:append(Stream, 1, [])),
+    ?assertEqual([Corrupt], mnesia:dirty_read(?EVENT_TABLE, Key)).
+
+event(Stream) ->
+    Command = es_contract_command_envelope:new(Stream, es_contract_command:new(test, 1, #{})),
+    es_contract_event_envelope:new(Command, 1, 0, es_contract_event:new(created, 2, #{})).
+
+collect(Event, _, Acc) ->
+    [Event | Acc].

@@ -2,8 +2,14 @@
 -moduledoc """
 Pedagogical file-based implementation of the event and snapshot store.
 
-Events and snapshots are serialized as Erlang terms, one per line, under a
-configurable root directory.
+The canonical `event_log.dat` holds one `{Position, Envelope}` Erlang term
+per line. Use stable values that round-trip through UTF-8 term text, not
+process-local identifiers or executable state. Appends verify the replacement
+before publishing it. Both folds return the original versioned envelopes.
+A legacy split log or an incompatible record blocks opening, reading and
+appending; conversion, if needed, is an offline operation.
+
+Snapshots live separately under the configured root directory.
 """.
 
 -behaviour(es_contract_event_store).
@@ -23,14 +29,18 @@ configurable root directory.
     event/0, stream_id/0, sequence/0, timestamp/0, snapshot/0, snapshot_data/0
 ]).
 
--type stream_id() :: es_contract_event:stream_id().
--type sequence() :: es_contract_event:sequence().
--type timestamp() :: non_neg_integer().
--type event() :: es_contract_event:t().
+-type stream_id() :: es_contract_stream:id().
+-type sequence() :: es_contract_stream:sequence().
+-type revision() :: es_contract_aggregate:revision().
+-type timestamp() :: es_contract_envelope:timestamp().
+-type event() :: es_contract_event_envelope:t().
 -type snapshot() :: es_contract_snapshot:t().
 -type snapshot_data() :: es_contract_snapshot:state().
 
--type journal_entry() :: {es_contract_event_store:position(), event()}.
+-type position() :: es_contract_event_store:position().
+-type journal_entry() :: {position(), event()}.
+-type revisions() :: #{stream_id() => revision()}.
+-type journal_error() :: atom() | {corrupted_event, atom()}.
 
 -define(DEFAULT_ROOT_DIR, "./data/store").
 -define(EVENTS_SUBDIR, "events").
@@ -42,17 +52,12 @@ configurable root directory.
 
 -spec start() -> ok | {error, term()}.
 start() ->
-    case ensure_dir(events_dir()) of
-        ok ->
-            case ensure_dir(snapshots_dir()) of
-                ok ->
-                    global:trans(lock_id(), fun initialize_journal/0);
-                {error, _} = Error ->
-                    Error
-            end;
-        {error, _} = Error ->
-            Error
-    end.
+    global:trans(lock_id(), fun() ->
+        maybe
+            {ok, _, _, _} ?= read_committed_entries(),
+            ensure_dir(snapshots_dir())
+        end
+    end).
 
 -spec stop() -> ok.
 stop() ->
@@ -62,9 +67,9 @@ stop() ->
     {ok, NewSequence} | {error, Reason}
 when
     StreamId :: stream_id(),
-    ExpectedSequence :: sequence(),
+    ExpectedSequence :: revision(),
     Events :: [event()],
-    NewSequence :: sequence(),
+    NewSequence :: revision(),
     Reason :: term().
 append(StreamId, ExpectedSequence, Events) ->
     case es_contract_event_store:validate_append(StreamId, ExpectedSequence, Events) of
@@ -77,67 +82,24 @@ append(StreamId, ExpectedSequence, Events) ->
             {error, Reason}
     end.
 
--spec append_locked(stream_id(), sequence(), [event()]) ->
-    {ok, sequence()} | {error, term()}.
+-spec append_locked(stream_id(), revision(), [event()]) ->
+    {ok, revision()} | {error, term()}.
 append_locked(StreamId, ExpectedSequence, Events) ->
-    case read_committed_entries() of
-        {ok, Entries} ->
-            ActualSequence = stream_sequence(StreamId, Entries),
-            case ActualSequence =:= ExpectedSequence of
-                true ->
-                    append_entries(Entries, ExpectedSequence, Events);
-                false ->
-                    {error, {wrong_expected_sequence, ExpectedSequence, ActualSequence}}
-            end;
-        {error, Reason} ->
-            {error, Reason}
+    maybe
+        {ok, Entries, Revisions, NextPosition} ?= read_committed_entries(),
+        case maps:get(StreamId, Revisions, 0) of
+            ExpectedSequence when Events =:= [] ->
+                {ok, ExpectedSequence};
+            ExpectedSequence ->
+                NewEntries = lists:enumerate(NextPosition, Events),
+                maybe
+                    ok ?= replace_journal(Entries ++ NewEntries),
+                    {ok, ExpectedSequence + length(Events)}
+                end;
+            ActualSequence ->
+                {error, {wrong_expected_sequence, ExpectedSequence, ActualSequence}}
+        end
     end.
-
--spec append_entries([journal_entry()], sequence(), [event()]) ->
-    {ok, sequence()} | {error, term()}.
-append_entries(_Entries, ExpectedSequence, []) ->
-    {ok, ExpectedSequence};
-append_entries(Entries, ExpectedSequence, Events) ->
-    NewEntries = Entries ++ events_with_positions(next_global_position(Entries), Events),
-    case replace_journal(NewEntries) of
-        ok ->
-            {ok, ExpectedSequence + length(Events)};
-        {error, Reason} ->
-            {error, Reason}
-    end.
-
--spec stream_sequence(stream_id(), [journal_entry()]) -> sequence().
-stream_sequence(StreamId, Entries) ->
-    lists:foldl(
-        fun
-            ({_, #{stream_id := EventStream, sequence := Sequence}}, ActualSequence) when
-                EventStream =:= StreamId
-            ->
-                max(Sequence, ActualSequence);
-            (_, ActualSequence) ->
-                ActualSequence
-        end,
-        0,
-        Entries
-    ).
-
--spec events_with_positions(es_contract_event_store:position(), [event()]) -> [journal_entry()].
-events_with_positions(Position, Events) ->
-    events_with_positions(Position, Events, []).
-
--spec events_with_positions(es_contract_event_store:position(), [event()], [journal_entry()]) ->
-    [journal_entry()].
-events_with_positions(_Position, [], Acc) ->
-    lists:reverse(Acc);
-events_with_positions(Position, [Event | Rest], Acc) ->
-    events_with_positions(Position + 1, Rest, [{Position, Event} | Acc]).
-
--spec next_global_position([journal_entry()]) -> es_contract_event_store:position().
-next_global_position([]) ->
-    0;
-next_global_position(Entries) ->
-    {Position, _} = lists:last(Entries),
-    Position + 1.
 
 -spec fold(StreamId, Fun, Acc0, Range) -> {ok, Acc1} | {error, Reason} when
     StreamId :: stream_id(),
@@ -157,55 +119,22 @@ next_global_position(Entries) ->
 fold(StreamId, FoldFun, InitialAcc, Range) when is_function(FoldFun, 3) ->
     From = es_contract_range:lower_bound(Range),
     To = es_contract_range:upper_bound(Range),
-    case read_events_for_stream(StreamId) of
-        {ok, Events} ->
-            {ok, fold_stream_events(Events, FoldFun, InitialAcc, From, To)};
-        {error, not_found} ->
-            {ok, InitialAcc};
-        {error, Reason} ->
-            {error, Reason}
-    end.
-
-fold_stream_events([], _FoldFun, Acc, _From, _To) ->
-    Acc;
-fold_stream_events([#{sequence := Sequence} = Event | Rest], FoldFun, Acc, From, To) ->
-    case within_range(Sequence, From, To) of
-        true ->
-            NextAcc = FoldFun(es_contract_event:from_storage(Event), Sequence, Acc),
-            fold_stream_events(Rest, FoldFun, NextAcc, From, To);
-        false ->
-            fold_stream_events(Rest, FoldFun, Acc, From, To)
+    maybe
+        {ok, Entries, _, _} ?= read_committed_entries(),
+        Fold = fun
+            ({_, #{headers := #{stream_id := Id, sequence := Seq}} = Event}, Acc) when
+                Id =:= StreamId, Seq >= From, Seq < To
+            ->
+                FoldFun(Event, Seq, Acc);
+            (_, Acc) ->
+                Acc
+        end,
+        {ok, lists:foldl(Fold, InitialAcc, Entries)}
     end.
 
 -spec serialize_to_line(journal_entry() | snapshot()) -> binary().
 serialize_to_line(Term) ->
     unicode:characters_to_binary(io_lib:format("~0p.~n", [Term])).
-
--spec within_range(sequence(), sequence() | 0, sequence() | infinity) -> boolean().
-within_range(Seq, From, infinity) ->
-    Seq >= From;
-within_range(Seq, From, To) ->
-    Seq >= From andalso Seq < To.
-
--spec read_events_for_stream(stream_id()) -> {ok, [event()]} | {error, not_found | term()}.
-read_events_for_stream(StreamId) ->
-    case read_committed_entries() of
-        {ok, Entries} ->
-            {ok, stream_events(StreamId, Entries)};
-        {error, Reason} ->
-            {error, Reason}
-    end.
-
--spec stream_events(stream_id(), [journal_entry()]) -> [event()].
-stream_events(StreamId, Entries) ->
-    lists:sort(
-        fun(#{sequence := First}, #{sequence := Second}) -> First =< Second end,
-        [
-            Event
-         || {_, #{stream_id := EventStreamId} = Event} <- Entries,
-            EventStreamId =:= StreamId
-        ]
-    ).
 
 -spec store(Snapshot) -> ok | {warning, Reason} when
     Snapshot :: snapshot(),
@@ -244,7 +173,7 @@ load_latest(StreamId) ->
             erlang:error(Reason)
     end.
 
--spec read_terms(file:filename()) -> {ok, [term()]} | {error, term()}.
+-spec read_terms(file:filename()) -> {ok, [term()]} | {error, atom() | {integer(), atom(), term()}}.
 read_terms(Path) ->
     case file:consult(Path) of
         {ok, Terms} ->
@@ -349,110 +278,92 @@ to_string(Value) when is_atom(Value) ->
 fold_all(FoldFun, InitialAcc, Range) when is_function(FoldFun, 3) ->
     From = es_contract_range:lower_bound(Range),
     To = es_contract_range:upper_bound(Range),
-    case read_committed_entries() of
-        {ok, Entries} ->
-            {ok, fold_global_entries(Entries, FoldFun, InitialAcc, From, To)};
-        {error, Reason} ->
-            {error, Reason}
+    maybe
+        {ok, Entries, _, _} ?= read_committed_entries(),
+        Fold = fun
+            ({Position, Event}, Acc) when Position >= From, Position < To ->
+                FoldFun(Event, Position, Acc);
+            (_, Acc) ->
+                Acc
+        end,
+        {ok, lists:foldl(Fold, InitialAcc, Entries)}
     end.
 
-fold_global_entries([], _FoldFun, Acc, _From, _To) ->
-    Acc;
-fold_global_entries([{Position, Event} | Rest], FoldFun, Acc, From, To) ->
-    case within_range(Position, From, To) of
-        true ->
-            NextAcc = FoldFun(es_contract_event:from_storage(Event), Position, Acc),
-            fold_global_entries(Rest, FoldFun, NextAcc, From, To);
-        false ->
-            fold_global_entries(Rest, FoldFun, Acc, From, To)
-    end.
-
--spec read_committed_entries() -> {ok, [journal_entry()]} | {error, term()}.
+%% Check the whole log before any consumer can see a prefix or an append
+%% can replace it. A split history is incompatible even beside a canonical file.
+-spec read_committed_entries() ->
+    {ok, [journal_entry()], revisions(), position()} | {error, journal_error()}.
 read_committed_entries() ->
-    case read_journal_entries() of
-        {ok, Entries} ->
-            {ok, Entries};
-        {error, not_found} ->
-            case legacy_data_present() of
-                {ok, false} ->
-                    {ok, []};
-                {ok, true} ->
-                    {error, legacy_migration_required};
-                {error, Reason} ->
-                    {error, Reason}
-            end;
-        {error, Reason} ->
-            {error, Reason}
+    maybe
+        ok ?= reject_split_journal(),
+        {ok, Entries} ?= read_journal_entries(),
+        {ok, Revisions, NextPosition} ?= validate_journal_entries(Entries, #{}, 0),
+        {ok, Entries, Revisions, NextPosition}
     end.
 
--spec read_journal_entries() -> {ok, [journal_entry()]} | {error, term()}.
+-spec read_journal_entries() ->
+    {ok, [term()]} | {error, atom() | {corrupted_event, invalid_journal}}.
 read_journal_entries() ->
-    case read_terms(journal_path()) of
-        {ok, Entries} ->
-            validate_journal_entries(Entries);
-        {error, Reason} ->
-            {error, Reason}
-    end.
-
--spec validate_journal_entries([term()]) -> {ok, [journal_entry()]} | {error, invalid_journal}.
-validate_journal_entries(Entries) ->
-    case lists:all(fun is_journal_entry/1, Entries) of
-        true ->
-            SortedEntries = lists:keysort(1, Entries),
-            case unique_positions(SortedEntries) of
-                true ->
-                    {ok, SortedEntries};
-                false ->
-                    {error, invalid_journal}
-            end;
-        false ->
-            {error, invalid_journal}
-    end.
-
--spec is_journal_entry(term()) -> boolean().
-is_journal_entry({Position, #{stream_id := _, sequence := Sequence}}) when
-    is_integer(Position), Position >= 0, is_integer(Sequence), Sequence >= 0
-->
-    true;
-is_journal_entry(_) ->
-    false.
-
--spec unique_positions([journal_entry()]) -> boolean().
-unique_positions([]) ->
-    true;
-unique_positions([{Position, _} | Rest]) ->
-    unique_positions(Rest, Position).
-
--spec unique_positions([journal_entry()], es_contract_event_store:position()) -> boolean().
-unique_positions([], _PreviousPosition) ->
-    true;
-unique_positions([{Position, _} | _Rest], Position) ->
-    false;
-unique_positions([{Position, _} | Rest], _PreviousPosition) ->
-    unique_positions(Rest, Position).
-
-%% A legacy split log must be checked and committed as a canonical journal at startup.
--spec legacy_data_present() -> {ok, boolean()} | {error, atom() | {no_translation, binary()}}.
-legacy_data_present() ->
-    case legacy_event_files_present() of
-        {ok, true} ->
-            {ok, true};
-        {ok, false} ->
-            legacy_global_index_present();
-        {error, Reason} ->
-            {error, Reason}
-    end.
-
--spec legacy_event_files_present() ->
-    {ok, boolean()} | {error, atom() | {no_translation, binary()}}.
-legacy_event_files_present() ->
-    case file:list_dir(events_dir()) of
-        {ok, Names} ->
-            {ok, lists:any(fun is_legacy_event_file/1, Names)};
+    Path = journal_path(),
+    case file:read_link_info(Path) of
         {error, enoent} ->
-            {ok, false};
-        {error, Reason} ->
-            {error, Reason}
+            {ok, []};
+        {ok, _} ->
+            case file:consult(Path) of
+                {error, {_, _, _}} -> {error, {corrupted_event, invalid_journal}};
+                Result -> Result
+            end;
+        {error, _} = Error ->
+            Error
+    end.
+
+-spec validate_journal_entries([term()], revisions(), position()) ->
+    {ok, revisions(), position()} | {error, {corrupted_event, atom()}}.
+validate_journal_entries([], Revisions, NextPosition) ->
+    {ok, Revisions, NextPosition};
+validate_journal_entries([{Position, Event} | Rest], Revisions, NextPosition) when
+    is_integer(Position), Position >= NextPosition
+->
+    case es_contract_event_envelope:validate(Event) of
+        ok ->
+            {StreamId, Sequence} = es_contract_event_envelope:key(Event),
+            case maps:get(StreamId, Revisions, 0) + 1 of
+                Sequence ->
+                    validate_journal_entries(Rest, Revisions#{StreamId => Sequence}, Position + 1);
+                _ ->
+                    {error, {corrupted_event, invalid_sequence}}
+            end;
+        {error, _} ->
+            {error, {corrupted_event, invalid_event_envelope}}
+    end;
+validate_journal_entries(_, _, _) ->
+    {error, {corrupted_event, invalid_journal}}.
+
+-type split_error() :: atom() | {corrupted_event, legacy_split_journal}.
+
+-spec reject_split_journal() -> ok | {error, split_error()}.
+reject_split_journal() ->
+    case file:read_link_info(legacy_global_index_path()) of
+        {ok, _} ->
+            {error, {corrupted_event, legacy_split_journal}};
+        {error, enoent} ->
+            reject_split_event_files();
+        {error, _} = Error ->
+            Error
+    end.
+
+-spec reject_split_event_files() -> ok | {error, split_error()}.
+reject_split_event_files() ->
+    case file:list_dir_all(events_dir()) of
+        {ok, Names} ->
+            case lists:any(fun is_legacy_event_file/1, Names) of
+                true -> {error, {corrupted_event, legacy_split_journal}};
+                false -> ok
+            end;
+        {error, enoent} ->
+            ok;
+        {error, _} = Error ->
+            Error
     end.
 
 -spec is_legacy_event_file(file:filename_all()) -> boolean().
@@ -461,113 +372,47 @@ is_legacy_event_file(Name) when is_binary(Name) ->
 is_legacy_event_file(Name) ->
     filename:extension(Name) =:= ?EVENT_EXT.
 
--spec legacy_global_index_present() -> {ok, boolean()} | {error, atom()}.
-legacy_global_index_present() ->
-    case file:read_file_info(legacy_global_index_path()) of
-        {ok, _} ->
-            {ok, true};
-        {error, enoent} ->
-            {ok, false};
-        {error, Reason} ->
-            {error, Reason}
-    end.
-
--spec initialize_journal() ->
-    ok | {error, atom() | {no_translation, binary()} | {integer(), atom(), term()}}.
-initialize_journal() ->
-    case read_journal_entries() of
-        {ok, _} ->
-            ok;
-        {error, not_found} ->
-            case legacy_data_present() of
-                {ok, true} -> migrate_legacy_journal();
-                {ok, false} -> ok;
-                {error, _} = Error -> Error
-            end;
-        {error, _} = Error ->
-            Error
-    end.
-
-%% Keep the old files as a backup, but only commit a migrated log when its
-%% index accounts for every stored event and preserves the global positions.
--spec migrate_legacy_journal() -> ok | {error, atom() | {integer(), atom(), term()}}.
-migrate_legacy_journal() ->
-    case read_terms(legacy_global_index_path()) of
-        {ok, Index} ->
-            try
-                Paths = filelib:wildcard(filename:join(events_dir(), "*" ++ ?EVENT_EXT)),
-                Events = lists:flatmap(
-                    fun(Path) ->
-                        {ok, Terms} = read_terms(Path),
-                        Terms
-                    end,
-                    Paths
-                ),
-                ByKey = maps:from_list([{es_contract_event:key(Event), Event} || Event <- Events]),
-                true = map_size(ByKey) =:= length(Events),
-                Entries = [{Position, maps:get(Key, ByKey)} || {Position, _Path, Key} <- Index],
-                true = length(Entries) =:= length(Events),
-                true = lists:sort([Key || {_, _, Key} <- Index]) =:= lists:sort(maps:keys(ByKey)),
-                {ok, OrderedEntries} = validate_journal_entries(Entries),
-                replace_journal(OrderedEntries)
-            catch
-                _:_ -> {error, legacy_migration_required}
-            end;
-        {error, not_found} ->
-            {error, legacy_migration_required};
-        {error, _} = Error ->
-            Error
-    end.
-
 -spec replace_journal([journal_entry()]) -> ok | {error, term()}.
 replace_journal(Entries) ->
-    case ensure_dir(root_dir()) of
-        ok ->
-            Path = journal_path(),
-            TemporaryPath = journal_temporary_path(Path),
-            case write_journal(TemporaryPath, Entries) of
-                ok ->
-                    case file:rename(TemporaryPath, Path) of
-                        ok ->
-                            ok;
-                        {error, Reason} ->
-                            _ = file:delete(TemporaryPath),
-                            {error, Reason}
-                    end;
-                {error, Reason} ->
-                    _ = file:delete(TemporaryPath),
-                    {error, Reason}
-            end;
-        {error, Reason} ->
-            {error, Reason}
+    Path = journal_path(),
+    TemporaryPath = journal_temporary_path(Path),
+    maybe
+        ok ?= ensure_dir(root_dir()),
+        {ok, Device} ?= file:open(TemporaryPath, [write, raw, binary, exclusive]),
+        maybe
+            ok ?= write_journal(Device, Entries),
+            ok ?= verify_journal(TemporaryPath, Entries),
+            ok ?= file:rename(TemporaryPath, Path)
+        else
+            {error, _} = Error ->
+                _ = file:delete(TemporaryPath),
+                Error
+        end
+    end.
+
+%% Pretty-printing can succeed for values that cannot be read back, e.g. references.
+-spec verify_journal(file:filename(), [journal_entry()]) ->
+    ok | {error, atom() | {storage_failure, {encoding_failed, non_roundtrippable_term}}}.
+verify_journal(Path, Entries) ->
+    case file:consult(Path) of
+        {ok, Entries} -> ok;
+        {error, Reason} when is_atom(Reason) -> {error, Reason};
+        _ -> {error, {storage_failure, {encoding_failed, non_roundtrippable_term}}}
     end.
 
 %% ponytail: full-log replacement is O(n); use a transactional store when log size matters.
--spec write_journal(file:filename(), [journal_entry()]) -> ok | {error, term()}.
-write_journal(Path, Entries) ->
-    case file:open(Path, [write, raw, binary]) of
-        {ok, Device} ->
-            WriteResult = file:write(Device, [serialize_to_line(Entry) || Entry <- Entries]),
-            SyncResult =
-                case WriteResult of
-                    ok ->
-                        file:sync(Device);
-                    {error, _} = Error ->
-                        Error
-                end,
-            CloseResult = file:close(Device),
-            journal_write_result(SyncResult, CloseResult);
-        {error, Reason} ->
-            {error, Reason}
+-spec write_journal(file:io_device(), [journal_entry()]) -> ok | {error, atom()}.
+write_journal(Device, Entries) ->
+    Result =
+        maybe
+            ok ?= file:write(Device, [serialize_to_line(Entry) || Entry <- Entries]),
+            file:sync(Device)
+        end,
+    CloseResult = file:close(Device),
+    case Result of
+        ok -> CloseResult;
+        {error, _} = Error -> Error
     end.
-
--spec journal_write_result(ok | {error, atom()}, ok | {error, atom()}) -> ok | {error, atom()}.
-journal_write_result(ok, ok) ->
-    ok;
-journal_write_result({error, Reason}, _CloseResult) ->
-    {error, Reason};
-journal_write_result(ok, {error, Reason}) ->
-    {error, Reason}.
 
 -spec lock_id() -> {{?MODULE, binary() | string()}, pid()}.
 %% ponytail: one shared-root append lock; use PostgreSQL/Mnesia for independent VMs.

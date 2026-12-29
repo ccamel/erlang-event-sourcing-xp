@@ -35,14 +35,16 @@ init() ->
     #{balances => #{}}.
 
 handle_event(
-    #{type := deposited, payload := #{account_id := Id, amount := Amount}},
+    #{headers := #{stream_id := {account, Id}},
+      data := #{type := deposited, payload := #{amount := Amount}}},
     _Position,
     #{balances := Balances} = State
 ) ->
     CurrentBalance = maps:get(Id, Balances, 0),
     {ok, State#{balances => Balances#{Id => CurrentBalance + Amount}}};
 handle_event(
-    #{type := withdrawn, payload := #{account_id := Id, amount := Amount}},
+    #{headers := #{stream_id := {account, Id}},
+      data := #{type := withdrawn, payload := #{amount := Amount}}},
     _Position,
     #{balances := Balances} = State
 ) ->
@@ -54,7 +56,7 @@ handle_event(_Event, _Position, State) ->
 name() ->
     account_balance_projection.
 
-event_filter(#{aggregate_type := account}) -> true;
+event_filter(#{headers := #{stream_id := {account, _}}}) -> true;
 event_filter(_) -> false.
 ```
 """.
@@ -68,7 +70,7 @@ Predicate function that determines whether an event should be processed.
 
 Returns `true` if the event should be handled, `false` to skip it.
 """.
--type event_filter() :: fun((es_contract_event:t()) -> boolean()).
+-type event_filter() :: fun((es_contract_event_envelope:t()) -> boolean()).
 
 -doc """
 Initialize the projection's callback state.
@@ -90,7 +92,10 @@ it to identify the runner. It must remain stable across restarts.
 -doc """
 Apply a selected global-log event to the projection's derived view.
 
-`Position` is the event's global position. For a continuous projection,
+`Event` is the original envelope with `data` normalized to the current version
+for its stream's aggregate type. `Position` is the original global position.
+
+For a continuous projection,
 returning `{ok, NewState}` means the view mutation has reached the projection's
 required durability level. The runner commits that position only afterwards.
 If it crashes after the mutation and before the checkpoint commit, the event is
@@ -106,7 +111,7 @@ Returns either `{ok, NewState}` or `{error, Reason}`.
 -callback handle_event(Event, Position, State) ->
     {ok, NewState} | {error, Reason}
 when
-    Event :: es_contract_event:t(),
+    Event :: es_contract_event_envelope:t(),
     Position :: es_contract_event_store:position(),
     State :: projection_state(),
     NewState :: projection_state(),
@@ -115,23 +120,20 @@ when
 -doc """
 Filter events to determine which ones this projection should process.
 
-This optional callback allows projections to subscribe to a subset of events
-rather than all events in the system. If not implemented, the projection
-will process all events.
+The filter receives the stored envelope **before** schema lookup and
+normalization. Select by structure, not by a payload that may still use a
+historical schema. For example:
 
-Common filtering strategies:
-- By aggregate type: `#{aggregate_type := account} -> true`
-- By event type: `#{type := user_created} -> true`
-- By stream pattern: `#{stream_id := {user, _}} -> true`
-- By tags: Check if event has specific tags
-- Combined criteria: Multiple conditions
+- By aggregate type: `#{headers := #{stream_id := {account, _}}}`
+- By event type: `#{data := #{type := user_created}}`
+- By application metadata: `#{metadata := #{region := europe}}`
 
-Returns `true` if the event should be processed, `false` to skip it.
-
-Note: This is an optional callback. If not implemented, all events are processed.
+Return `true` to normalize and handle the event, `false` to skip it. Continuous
+runners checkpoint skipped positions too. Without a filter all events are
+selected, so their aggregate types must all be registered.
 """.
 -callback event_filter(Event) -> ShouldProcess when
-    Event :: es_contract_event:t(),
+    Event :: es_contract_event_envelope:t(),
     ShouldProcess :: boolean().
 
 -optional_callbacks([event_filter/1]).

@@ -12,6 +12,9 @@
 suite_test_() ->
     TestCases = [
         {"WASM decides and persists events", fun wasm_decision/0},
+        {"WASM no-op does not commit its command ID", {timeout, 30, fun wasm_noop/0}},
+        {"Promotion guest decides and applies versioned events", {timeout, 30, fun promotion/0}},
+        {"WASM emissions must already be current", fun wasm_invalid_emission/0},
         {"WASM refusal persists nothing", fun wasm_refusal/0},
         %% Rehydration spans several individually bounded guest invocations.
         {"WASM aggregate replays events", {timeout, 30, fun wasm_replay/0}},
@@ -26,7 +29,8 @@ suite_test_() ->
         {"WASM bridge encodes JSON value shapes", fun wasm_json_term_shapes/0},
         {"WASM bridge rejects unsupported JSON", fun wasm_json_term_rejections/0},
         {"WASM bridge reports load and output failures", fun wasm_bridge_failures/0},
-        {"WASM domain rejects invalid guest contracts", fun wasm_domain_invalid_results/0},
+        {"WASM domain rejects invalid guest contracts",
+            {timeout, 30, fun wasm_domain_invalid_results/0}},
         {"WASM domain wraps guest execution failures", fun wasm_domain_execution_failures/0}
     ],
     {foreach, fun setup/0, fun teardown/1, TestCases}.
@@ -65,6 +69,7 @@ teardown({StartedApps, Env}) ->
     _ = file:delete(fixture_path("failing-domain.js")),
     _ = file:delete(fixture_path("exit-zero.js")),
     _ = file:delete(fixture_path("exit-error.js")),
+    _ = file:delete(fixture_path("duplicate-json.js")),
     lists:foreach(
         fun
             ({App, Key, {ok, Value}}) -> application:set_env(App, Key, Value);
@@ -88,11 +93,62 @@ wasm_decision() ->
     #{headers := #{id := CommandId}} = Envelope,
     ?assertEqual(ok, es_kernel_aggregate:execute(Pid, Envelope)),
     [Event] = events(?NORMAL_TYPE, Id),
-    ?assertEqual(<<"opened">>, maps:get(type, Event)),
-    ?assertEqual(#{<<"type">> => <<"opened">>}, maps:get(payload, Event)),
-    ?assertMatch(<<_:128>>, maps:get(id, Event)),
+    ?assertEqual(
+        es_contract_event:new(<<"opened">>, 1, #{<<"budget">> => 100}), maps:get(data, Event)
+    ),
     ?assertEqual(Metadata, maps:get(metadata, Event)),
-    ?assertMatch(#{command_id := CommandId, recorded_at := _}, maps:get(headers, Event)).
+    ?assertMatch(
+        #{
+            id := <<_:128>>,
+            stream_id := {?NORMAL_TYPE, Id},
+            sequence := 1,
+            command_id := CommandId,
+            recorded_at := _
+        },
+        maps:get(headers, Event)
+    ).
+
+wasm_noop() ->
+    Id = aggregate_id(),
+    {ok, Pid} = start_aggregate(?NORMAL_TYPE, Id, #{}),
+    Check = envelope(?NORMAL_TYPE, Id, check_new),
+    ?assertEqual(ok, es_kernel_aggregate:execute(Pid, Check)),
+    ?assertEqual([], events(?NORMAL_TYPE, Id)),
+    ok = es_kernel_aggregate:execute(Pid, envelope(?NORMAL_TYPE, Id, open)),
+    ?assertEqual({error, <<"already_open">>}, es_kernel_aggregate:execute(Pid, Check)).
+
+promotion() ->
+    Source = filename:join(code:priv_dir(es_xp), "promotion_campaign.js"),
+    Domain = domain(ensure_qjs(), Source, 5000),
+    {ok, New} = es_kernel_domain:init(Domain),
+    Budget = #{<<"budget">> => 100},
+    Open = es_contract_command:new(open_campaign, 1, Budget),
+    Opened = es_contract_event:new(<<"campaign_opened">>, 1, Budget),
+    ?assertEqual({ok, {accepted, [Opened]}}, es_kernel_domain:handle_command(Domain, Open, New)),
+    {ok, Active} = es_kernel_domain:apply_event(Domain, Opened, New),
+    Claim = es_contract_command:new(claim_discount, 1, #{
+        <<"customer_id">> => <<"alice">>, <<"cart_total">> => 200, <<"tier">> => <<"gold">>
+    }),
+    Granted = es_contract_event:new(<<"discount_granted">>, 1, #{
+        <<"customer_id">> => <<"alice">>, <<"amount">> => 40
+    }),
+    ?assertEqual(
+        {ok, {accepted, [Granted]}}, es_kernel_domain:handle_command(Domain, Claim, Active)
+    ),
+    {ok, Claimed} = es_kernel_domain:apply_event(Domain, Granted, Active),
+    ?assertEqual(60, maps:get(<<"budget_remaining">>, Claimed)),
+    ?assertEqual(
+        {ok, {rejected, <<"already_claimed">>}},
+        es_kernel_domain:handle_command(Domain, Claim, Claimed)
+    ).
+
+wasm_invalid_emission() ->
+    Id = aggregate_id(),
+    ?assertEqual(
+        {error, {invalid_emission, {unexpected_schema_version, {<<"claimed">>, 3}, 1}}},
+        es_kernel:dispatch(envelope(?NORMAL_TYPE, Id, future))
+    ),
+    ?assertEqual([], events(?NORMAL_TYPE, Id)).
 
 wasm_refusal() ->
     Id = aggregate_id(),
@@ -130,10 +186,9 @@ wasm_snapshot_rehydration() ->
 
 wasm_execution_failure() ->
     Id = aggregate_id(),
-    {ok, Pid} = start_aggregate(?NORMAL_TYPE, Id, #{}),
     ?assertMatch(
-        {error, {domain_execution_failed, _}},
-        es_kernel_aggregate:execute(Pid, envelope(?NORMAL_TYPE, Id, crash))
+        {error, {runtime_failure, {execution_failed, _}}},
+        es_kernel:dispatch(envelope(?NORMAL_TYPE, Id, crash))
     ),
     ?assertEqual([], events(?NORMAL_TYPE, Id)).
 
@@ -155,7 +210,7 @@ wasm_timeout_api() ->
     Id = aggregate_id(),
     Started = erlang:monotonic_time(millisecond),
     ?assertEqual(
-        {error, {domain_execution_failed, timeout}},
+        {error, {runtime_failure, timeout}},
         es_kernel:dispatch(envelope(?TIMEOUT_TYPE, Id, slow))
     ),
     ?assert(erlang:monotonic_time(millisecond) - Started >= 6000).
@@ -176,23 +231,23 @@ wasm_proto_key() ->
 
 wasm_registry_conflict() ->
     Domain = domain(ensure_qjs(), fixture_path("campaign.js"), 5001),
-    ?assertMatch(
-        {already_registered, {?NORMAL_TYPE, _}},
-        (try
-            es_kernel_registry:register(?NORMAL_TYPE, Domain)
-        catch
-            error:Reason -> Reason
-        end)
+    ?assertEqual(
+        {error, {registration_conflict, ?NORMAL_TYPE}},
+        es_kernel_registry:register(?NORMAL_TYPE, #{domain => Domain})
     ).
 
 wasm_bridge_limits() ->
     Domain = domain(ensure_qjs(), fixture_path("campaign.js"), 5000),
     ?assertMatch(
-        {error, _},
-        es_runtime_wasm_qjs:invoke(Domain#{limits => #{fuel => 0}}, #{<<"op">> => <<"echo">>})
+        {error, {resource_exhausted, #{class := exhaustion, kind := out_of_fuel}}},
+        es_kernel_domain:init(Domain#{limits => #{fuel => 1}})
     ),
     ?assertMatch(
-        {error, {worker_crashed, _}},
+        {error, {resource_exhausted, #{class := exhaustion, kind := memory_limit}}},
+        es_kernel_domain:init(Domain#{limits => #{max_memory_pages => 0}})
+    ),
+    ?assertMatch(
+        {error, {execution_failed, {worker_crashed, _}}},
         es_runtime_wasm_qjs:invoke(
             Domain#{limits => #{max_heap_words => not_an_integer}},
             #{<<"op">> => <<"echo">>}
@@ -218,52 +273,61 @@ wasm_guest_exit_codes() ->
         {ok, #{<<"state">> => #{}}},
         es_runtime_wasm_qjs:invoke(ZeroExitDomain, #{<<"op">> => <<"init">>})
     ),
+    Duplicate = source_domain(
+        "duplicate-json.js",
+        <<
+            "import * as std from 'std';\n"
+            "function main() { std.out.puts('{\"state\":1,\"state\":2}'); std.exit(0); }\n"
+        >>
+    ),
+    ?assertMatch({error, {invalid_result, {invalid_json, _}}}, es_kernel_domain:init(Duplicate)),
     ErrorExitDomain = source_domain(
         "exit-error.js",
         <<"import * as std from 'std';\nfunction main(_input) { std.exit(13); }\n">>
     ),
     ?assertMatch(
-        {error, {guest_exit, 13, _}},
+        {error, {execution_failed, {guest_exit, 13, _}}},
         es_runtime_wasm_qjs:invoke(ErrorExitDomain, #{<<"op">> => <<"init">>})
     ).
 
 wasm_json_term_shapes() ->
     Domain = domain(ensure_qjs(), fixture_path("campaign.js"), 5000),
     Input = #{
-        atom_key => [true, false, null, {1, <<"two">>}],
-        7 => available,
+        <<"values">> => [true, false, null, [1, <<"two">>, 2.5], 9_007_199_254_740_991],
         <<"op">> => <<"echo">>
     },
-    ?assertEqual(
-        {ok, #{
-            <<"atom_key">> => [true, false, null, [1, <<"two">>]],
-            <<"7">> => <<"available">>,
-            <<"op">> => <<"echo">>
-        }},
-        es_runtime_wasm_qjs:invoke(Domain, Input)
-    ).
+    ?assertEqual({ok, Input}, es_runtime_wasm_qjs:invoke(Domain, Input)).
 
 wasm_json_term_rejections() ->
     Domain = domain(ensure_qjs(), fixture_path("campaign.js"), 5000),
-    Pid = self(),
-    ?assertError(
-        {unsupported_json_term, Pid},
-        es_runtime_wasm_qjs:invoke(Domain, #{<<"op">> => <<"echo">>, <<"bad">> => Pid})
+    lists:foreach(
+        fun(Value) ->
+            Command = es_contract_command:new(open, 2, #{<<"budget">> => Value}),
+            ?assertEqual(
+                {error, {execution_failed, {unsupported_json_term, Value}}},
+                es_kernel_domain:handle_command(Domain, Command, #{})
+            )
+        end,
+        [self(), {1, 2}, available, [1 | 2], 1.0, 9_007_199_254_740_992]
     ),
-    ?assertError(
-        {unsupported_json_key, Pid},
-        es_runtime_wasm_qjs:invoke(Domain, #{Pid => <<"bad key">>})
+    ?assertEqual(
+        {error, {execution_failed, {unsupported_json_key, budget}}},
+        es_runtime_wasm_qjs:invoke(Domain, #{budget => 1, <<"budget">> => 2})
+    ),
+    ?assertMatch(
+        {error, {execution_failed, {invalid_byte, _}}},
+        es_runtime_wasm_qjs:invoke(Domain, #{<<"bad">> => <<255>>})
     ).
 
 wasm_bridge_failures() ->
     SourcePath = fixture_path("campaign.js"),
     Domain = domain(ensure_qjs(), SourcePath, 5000),
     ?assertMatch(
-        {error, {module_load_failed, _}},
+        {error, {execution_failed, {module_load_failed, _}}},
         es_runtime_wasm_qjs:invoke(Domain#{module => fixture_path("missing.wasm")}, #{})
     ),
     ?assertMatch(
-        {error, {source_read_failed, _}},
+        {error, {execution_failed, {source_read_failed, _}}},
         es_runtime_wasm_qjs:invoke(Domain#{source => fixture_path("missing.js")}, #{})
     ),
     InvalidJsonDomain = source_domain(
@@ -271,7 +335,7 @@ wasm_bridge_failures() ->
         <<"function main(_input) { return undefined; }\n">>
     ),
     ?assertMatch(
-        {error, {invalid_json, _}},
+        {error, {invalid_result, {invalid_json, _}}},
         es_runtime_wasm_qjs:invoke(InvalidJsonDomain, #{<<"op">> => <<"echo">>})
     ).
 
@@ -281,39 +345,57 @@ wasm_domain_invalid_results() ->
         <<
             "function main(input) {\n"
             "  if (input.op === 'init') return {};\n"
-            "  if (input.op === 'decide' && input.command.type === 'bad_events') return {events: [{}]};\n"
-            "  if (input.op === 'decide') return {};\n"
-            "  if (input.op === 'apply') return {};\n"
+            "  if (input.op === 'apply' && input.event.type === 'second') return {state: input.event};\n"
+            "  if (input.op === 'apply') return {state: {}, error: 'ignored'};\n"
+            "  if (input.command.type === 'ambiguous') return {accepted: [], rejected: 'no'};\n"
+            "  if (input.command.type === 'legacy') return {events: []};\n"
+            "  if (input.command.type === 'lossy') return {rejected: {x: NaN}};\n"
+            "  const valid = {type: 'first', schema_version: 1, payload: {}};\n"
+            "  return {accepted: [valid, input.command.payload]};\n"
             "}\n"
         >>
     ),
+    ?assertEqual({error, {invalid_result, {invalid_state, #{}}}}, es_kernel_domain:init(Domain)),
     ?assertMatch(
-        {invalid_domain_result, #{}},
-        (try
-            es_kernel_domain:init(Domain)
-        catch
-            error:Reason -> Reason
-        end)
+        {error, {invalid_result, {invalid_state, _}}},
+        es_kernel_domain:apply_event(Domain, es_contract_event:new(<<"opened">>, 1, #{}), #{})
     ),
-    ?assertEqual(
-        {error, {invalid_domain_result, #{}}},
-        es_kernel_domain:handle_command(Domain, command(invalid), #{})
-    ),
-    ?assertEqual(
-        {error, {invalid_domain_events, [#{}]}},
-        es_kernel_domain:handle_command(Domain, command(bad_events), #{})
+    lists:foreach(
+        fun(Type) ->
+            ?assertMatch(
+                {error, {invalid_result, {invalid_decision, _}}},
+                es_kernel_domain:handle_command(Domain, command(Type), #{})
+            )
+        end,
+        [ambiguous, legacy]
     ),
     ?assertMatch(
-        {invalid_domain_result, #{}},
-        (try
-            es_kernel_domain:apply_event(Domain, #{<<"type">> => <<"opened">>}, #{})
-        catch
-            error:Reason -> Reason
-        end)
+        {error, {invalid_result, {invalid_json, _}}},
+        es_kernel_domain:handle_command(Domain, command(lossy), #{})
     ),
-    ?assertError(
-        {invalid_domain_event, #{}},
-        es_kernel_domain:event_type(Domain, #{})
+    Event = #{<<"type">> => <<"second">>, <<"schema_version">> => 3, <<"payload">> => #{}},
+    First = es_contract_event:new(<<"first">>, 1, #{}),
+    Second = es_contract_event:new(<<"second">>, 3, #{}),
+    ?assertEqual(
+        {ok, {accepted, [First, Second]}},
+        es_kernel_domain:handle_command(Domain, es_contract_command:new(emit, 1, Event), #{})
+    ),
+    ?assertEqual({ok, Event}, es_kernel_domain:apply_event(Domain, Second, #{})),
+    lists:foreach(
+        fun(Invalid) ->
+            ?assertEqual(
+                {error, {invalid_result, {invalid_event, Invalid}}},
+                es_kernel_domain:handle_command(
+                    Domain, es_contract_command:new(emit, 1, Invalid), #{}
+                )
+            )
+        end,
+        [
+            maps:remove(<<"schema_version">>, Event),
+            Event#{<<"schema_version">> := 0},
+            Event#{<<"type">> := null},
+            Event#{<<"extra">> => true}
+        ]
     ).
 
 wasm_domain_execution_failures() ->
@@ -321,26 +403,15 @@ wasm_domain_execution_failures() ->
         "failing-domain.js",
         <<"function main(_input) { throw new Error('boom'); }\n">>
     ),
+    ?assertMatch({error, {execution_failed, _}}, es_kernel_domain:init(Domain)),
     ?assertMatch(
-        {domain_init_failed, _},
-        (try
-            es_kernel_domain:init(Domain)
-        catch
-            error:Reason -> Reason
-        end)
-    ),
-    ?assertMatch(
-        {domain_apply_failed, _},
-        (try
-            es_kernel_domain:apply_event(Domain, #{<<"type">> => <<"opened">>}, #{})
-        catch
-            error:Reason -> Reason
-        end)
+        {error, {execution_failed, _}},
+        es_kernel_domain:apply_event(Domain, es_contract_event:new(<<"opened">>, 1, #{}), #{})
     ).
 
 register_domains(QjsModule, SourcePath) ->
-    ok = es_kernel_registry:register(?NORMAL_TYPE, domain(QjsModule, SourcePath, 5000)),
-    ok = es_kernel_registry:register(?TIMEOUT_TYPE, domain(QjsModule, SourcePath, 6000)).
+    ok = es_kernel_registry:register(?NORMAL_TYPE, #{domain => domain(QjsModule, SourcePath, 5000)}),
+    ok = es_kernel_registry:register(?TIMEOUT_TYPE, #{domain => domain(QjsModule, SourcePath, 6000)}).
 
 domain(QjsModule, SourcePath, Timeout) ->
     #{
@@ -368,7 +439,7 @@ envelope(Type, Id, CommandType) ->
     es_contract_command_envelope:new({Type, Id}, command(CommandType)).
 
 command(open) ->
-    es_contract_command:new(open, 2, #{budget => 100});
+    es_contract_command:new(open, 2, #{<<"budget">> => 100});
 command(Type) ->
     es_contract_command:new(Type, 1, #{}).
 
@@ -441,22 +512,31 @@ fixture_source() ->
         "  if (input.op === 'init') return {state: {status: 'new', claimed: false}};\n"
         "  if (input.op === 'decide') {\n"
         "    switch (input.command.type) {\n"
+        "      case 'check_new':\n"
+        "        return input.state.status === 'new' ? {accepted: []} : {rejected: 'already_open'};\n"
         "      case 'open':\n"
         "        if (Object.keys(input.command).length !== 3 || input.command.schema_version !== 2 ||\n"
-        "            input.command.payload.budget !== 100) return {error: 'invalid_command'};\n"
-        "        return input.state.status === 'new' ? {events: [{type: 'opened'}]} : {error: 'invalid'};\n"
-        "      case 'claim': return input.state.claimed ? {error: 'already_claimed'} : {events: [{type: 'claimed'}]};\n"
-        "      case 'reject': return {error: 'rejected'};\n"
+        "            input.command.payload.budget !== 100) return {rejected: 'invalid_command'};\n"
+        "        if (input.state.status !== 'new') return {rejected: 'invalid'};\n"
+        "        return {accepted: [{type: 'opened', schema_version: 1, payload: {budget: 100}}]};\n"
+        "      case 'claim':\n"
+        "        if (input.state.claimed) return {rejected: 'already_claimed'};\n"
+        "        return {accepted: [{type: 'claimed', schema_version: 1, payload: {}}]};\n"
+        "      case 'future': return {accepted: [{type: 'claimed', schema_version: 3, payload: {}}]};\n"
+        "      case 'reject': return {rejected: 'rejected'};\n"
         "      case 'crash': throw new Error('boom');\n"
         "      case 'slow': for (;;) {}\n"
-        "      default: return {error: 'invalid'};\n"
+        "      default: return {rejected: 'invalid'};\n"
         "    }\n"
         "  }\n"
         "  if (input.op === 'apply') {\n"
-        "    if (input.event.type === 'opened') return {state: {status: 'open', claimed: false}};\n"
+        "    if (Object.keys(input.event).length !== 3 || input.event.schema_version !== 1)\n"
+        "      throw new Error('invalid event');\n"
+        "    if (input.event.type === 'opened' && input.event.payload.budget === 100)\n"
+        "      return {state: {status: 'open', claimed: false}};\n"
         "    if (input.event.type === 'claimed') return {state: {status: input.state.status, claimed: true}};\n"
         "    throw new Error('unknown event');\n"
         "  }\n"
-        "  return {error: 'invalid'};\n"
+        "  throw new Error('invalid operation');\n"
         "}\n"
     >>.

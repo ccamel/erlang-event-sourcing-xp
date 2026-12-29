@@ -10,20 +10,26 @@ init() ->
 name() ->
     bank_account_balance_projection.
 
-event_filter(#{aggregate_type := bank_account}) ->
+event_filter(#{headers := #{stream_id := {bank_account, _}}}) ->
     true;
 event_filter(_) ->
     false.
 
 handle_event(
-    #{stream_id := {bank_account, AccountId}, type := deposited, payload := #{amount := Amount}},
+    #{
+        headers := #{stream_id := {bank_account, AccountId}},
+        data := #{type := deposited, schema_version := 1, payload := #{amount := Amount}}
+    },
     Position,
     State
 ) ->
     ok = es_xp_balance_view:record_change(Position, AccountId, Amount),
     {ok, State};
 handle_event(
-    #{stream_id := {bank_account, AccountId}, type := withdrawn, payload := #{amount := Amount}},
+    #{
+        headers := #{stream_id := {bank_account, AccountId}},
+        data := #{type := withdrawn, schema_version := 1, payload := #{amount := Amount}}
+    },
     Position,
     State
 ) ->

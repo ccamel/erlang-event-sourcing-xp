@@ -3,7 +3,7 @@
 -include_lib("eunit/include/eunit.hrl").
 
 -define(STORE, {es_store_ets, es_store_ets}).
--define(STREAM_A, {user, <<"account-A">>}).
+-define(STREAM_A, {?MODULE, <<"account-A">>}).
 -define(PROJECTION_PG_SCOPE, es_projection_pg).
 
 suite_test_() ->
@@ -24,6 +24,7 @@ suite_test_() ->
 
 setup() ->
     {DefaultPg, OwnsDefaultPg} = ensure_default_pg(),
+    ok = es_kernel_registry:register(?MODULE, #{}),
     {ok, Started} = application:ensure_all_started([es_store_ets, es_kernel, es_projection]),
     {DefaultPg, OwnsDefaultPg, Started}.
 
@@ -53,9 +54,8 @@ managed_runner_can_be_started_and_stopped() ->
     ?assertEqual({error, not_found}, es_projection:lookup(collect_projection)).
 
 managed_runner_wakes_on_append() ->
-    Timestamp = erlang:system_time(),
-    FirstEvent = es_kernel_store:new_event(?STREAM_A, user, created, 1, Timestamp, #{}),
-    SecondEvent = es_kernel_store:new_event(?STREAM_A, user, updated, 2, Timestamp, #{}),
+    FirstEvent = es_projection_fixture:event(?STREAM_A, 1, created),
+    SecondEvent = es_projection_fixture:event(?STREAM_A, 2, updated),
     ?assertEqual({ok, 1}, es_kernel_store:append(?STORE, ?STREAM_A, 0, [FirstEvent])),
     {ok, _Pid} = es_projection:start(
         ?STORE,
@@ -71,9 +71,8 @@ managed_runner_wakes_on_append() ->
     end.
 
 managed_runner_recovers_after_pg_restart() ->
-    Timestamp = erlang:system_time(),
-    FirstEvent = es_kernel_store:new_event(?STREAM_A, user, created, 1, Timestamp, #{}),
-    SecondEvent = es_kernel_store:new_event(?STREAM_A, user, updated, 2, Timestamp, #{}),
+    FirstEvent = es_projection_fixture:event(?STREAM_A, 1, created),
+    SecondEvent = es_projection_fixture:event(?STREAM_A, 2, updated),
     ?assertEqual({ok, 1}, es_kernel_store:append(?STORE, ?STREAM_A, 0, [FirstEvent])),
     {ok, Pid} = es_projection:start(
         ?STORE,
@@ -123,8 +122,7 @@ managed_runner_ignores_stale_subscription_messages() ->
         wait_for_pg_member(Pid, 20),
         Pid ! retry_pg_subscription,
         Pid ! unexpected_message,
-        Timestamp = erlang:system_time(),
-        Event = es_kernel_store:new_event(?STREAM_A, user, created, 1, Timestamp, #{}),
+        Event = es_projection_fixture:event(?STREAM_A, 1, created),
         ?assertEqual({ok, 1}, es_kernel_store:append(?STORE, ?STREAM_A, 0, [Event])),
         wait_for_checkpoint(collect_projection, 0, 20)
     after
@@ -132,16 +130,14 @@ managed_runner_ignores_stale_subscription_messages() ->
     end.
 
 dead_runner_is_removed_from_registry() ->
-    Timestamp = erlang:system_time(),
-    Event = es_kernel_store:new_event(?STREAM_A, user, fail, 1, Timestamp, #{}),
-    ?assertEqual({ok, 1}, es_kernel_store:append(?STORE, ?STREAM_A, 0, [Event])),
-
     {ok, Pid} = es_projection:start(
         ?STORE, es_projection_failing, #{
             checkpoint_store => es_projection_checkpoint_ets, poll_interval => 20
         }
     ),
     ?assertEqual({ok, Pid}, es_projection:lookup(failing_projection)),
+    Event = es_projection_fixture:event(?STREAM_A, 1, fail),
+    ?assertEqual({ok, 1}, es_kernel_store:append(?STORE, ?STREAM_A, 0, [Event])),
     wait_until_removed(failing_projection, 20).
 
 wait_until_removed(_ProjectionName, 0) ->

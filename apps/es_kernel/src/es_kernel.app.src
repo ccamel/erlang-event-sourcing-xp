@@ -13,6 +13,7 @@
         es_kernel_registry,
         es_kernel_store,
         es_kernel_domain,
+        es_kernel_event_schema,
         es_kernel_mgr_aggregate,
         es_kernel_aggregate,
         es_kernel_aggregate_sup,

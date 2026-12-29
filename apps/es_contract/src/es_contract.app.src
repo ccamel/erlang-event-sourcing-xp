@@ -10,11 +10,14 @@
         es_contract_domain,
         es_contract_envelope,
         es_contract_event,
+        es_contract_event_envelope,
+        es_contract_event_schema,
         es_contract_event_store,
         es_contract_message,
         es_contract_range,
         es_contract_snapshot,
-        es_contract_snapshot_store
+        es_contract_snapshot_store,
+        es_contract_stream
     ]},
     {licenses, ["BSD 3-Clause"]},
     {links, []}

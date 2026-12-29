@@ -1,4 +1,6 @@
 -module(es_kernel_domain_tests).
+-behaviour(es_contract_aggregate).
+-export([init/0, handle_command/2, apply_event/2, handle_event/3]).
 
 -include_lib("eunit/include/eunit.hrl").
 
@@ -6,13 +8,11 @@
 -define(STORE, {es_store_ets, es_store_ets}).
 
 custom_runtime_aggregate_test() ->
-    with_registration(?TYPE, fun() ->
-        ok = es_kernel_registry:register(?TYPE, domain()),
-        with_store(fun() ->
-            replay_without_snapshot(),
-            replay_with_snapshot(),
-            retry_without_events()
-        end)
+    ok = es_kernel_registry:register(?TYPE, #{domain => domain()}),
+    with_store(fun() ->
+        replay_without_snapshot(),
+        replay_with_snapshot(),
+        retry_without_events()
     end).
 
 replay_without_snapshot() ->
@@ -31,14 +31,17 @@ replay_without_snapshot() ->
         ?assertEqual({error, insufficient_balance}, execute(Pid, Id, withdraw, 17)),
         ?assertEqual(ok, execute(Pid, Id, idle, undefined)),
         [First, Second] = events(Stream),
-        ?assertEqual([1, 2], [maps:get(sequence, E) || E <- [First, Second]]),
+        ?assertEqual([1, 2], [Seq || #{headers := #{sequence := Seq}} <- [First, Second]]),
         lists:foreach(
             fun(Event) ->
                 ?assertMatch(
                     #{
                         headers := #{command_id := CommandId},
-                        type := <<"balance_changed">>,
-                        payload := {credit, 3}
+                        data := #{
+                            type := <<"balance_changed">>,
+                            schema_version := 1,
+                            payload := {credit, 3}
+                        }
                     },
                     Event
                 ),
@@ -53,9 +56,9 @@ replay_without_snapshot() ->
         ?assertEqual({error, insufficient_balance}, execute(Pid, Id, withdraw, 1)),
         ?assertMatch(
             [
-                #{sequence := 1, payload := {credit, 3}},
-                #{sequence := 2, payload := {credit, 3}},
-                #{sequence := 3, payload := {debit, 16}}
+                #{headers := #{sequence := 1}, data := #{payload := {credit, 3}}},
+                #{headers := #{sequence := 2}, data := #{payload := {credit, 3}}},
+                #{headers := #{sequence := 3}, data := #{payload := {debit, 16}}}
             ],
             events(Stream)
         )
@@ -77,7 +80,7 @@ replay_with_snapshot() ->
         ?assertEqual(ok, execute(Pid, Id, withdraw, 28)),
         ?assertEqual({error, insufficient_balance}, execute(Pid, Id, withdraw, 1)),
         ?assertMatch(
-            [#{sequence := 4, payload := {debit, 28}}],
+            [#{headers := #{sequence := 4}, data := #{payload := {debit, 28}}}],
             lists:nthtail(3, events(Stream))
         )
     end).
@@ -94,83 +97,136 @@ retry_without_events() ->
         ?assertEqual(ok, es_kernel_aggregate:execute(Pid, Debit))
     end),
     ?assertMatch(
-        [#{payload := {credit, 6}}, #{payload := {debit, 12}}],
+        [#{data := #{payload := {credit, 6}}}, #{data := #{payload := {debit, 12}}}],
         events({?TYPE, Id})
     ).
 
-registration_validation_test() ->
-    Type = es_kernel_invalid_runtime_test,
-    with_registration(Type, fun() ->
-        Invalid = [
-            invalid,
-            [],
-            #{},
-            #{runtime => <<"runtime">>},
-            #{runtime => erlang},
-            #{runtime => erlang, module => <<"module">>}
+%% The aggregate decides on the sum; the projection independently records each fact.
+init() -> 0.
+
+handle_command(#{type := check, payload := Total}, Total) -> {accepted, []};
+handle_command(#{type := check}, _) -> {rejected, wrong_total};
+handle_command(#{type := emit, payload := Events}, _) -> {accepted, Events};
+handle_command(#{type := crash}, _) -> error(badarith).
+
+apply_event(#{type := credited, schema_version := 3, payload := #{amount := N}}, Total) ->
+    Total + N.
+
+handle_event(
+    #{data := #{type := credited, schema_version := 3, payload := #{amount := N}}} = E,
+    Position,
+    Total
+) ->
+    #{headers := #{sequence := Seq, recorded_at := 123}, metadata := #{source := archive}} = E,
+    Seq = Position + 1,
+    {ok, Total + N}.
+
+history_test() ->
+    Type = evolving_credits,
+    Domain = #{runtime => erlang, module => ?MODULE},
+    ok = es_kernel_registry:register(Type, #{
+        domain => Domain, event_schema => es_kernel_event_schema_tests
+    }),
+    with_store(fun() ->
+        Id = make_ref(),
+        Stream = {Type, Id},
+        Cmd = es_contract_command_envelope:new(
+            Stream,
+            es_contract_command:new(import, 1, []),
+            #{metadata => #{source => archive}}
+        ),
+        History = [
+            es_contract_event_envelope:new(Cmd, V, 123, es_contract_event:new(credited, V, N))
+         || {V, N} <- [{1, 5}, {2, {credit, 7}}, {3, #{amount => 11}}]
         ],
-        lists:foreach(
-            fun(Domain) ->
-                ?assertError(
-                    {invalid_domain_descriptor, Domain},
-                    es_kernel_registry:register(Type, Domain)
-                ),
-                ?assertEqual({error, not_found}, es_kernel_registry:lookup(Type))
-            end,
-            Invalid
+        ?assertEqual({ok, 3}, es_kernel_store:append(?STORE, Stream, 0, History)),
+        {ok, Total, 2} = es_projection:run_once(?STORE, ?MODULE, #{}),
+        ?assertEqual(23, Total),
+        {ok, Pid} = start_unlinked(Type, Id),
+        Send = fun(Op, Data) ->
+            es_kernel_aggregate:execute(
+                Pid,
+                es_contract_command_envelope:new(Stream, es_contract_command:new(Op, 1, Data))
+            )
+        end,
+        try
+            ?assertEqual(ok, Send(check, Total)),
+            Current = es_contract_event:new(credited, 3, #{amount => 1}),
+            lists:foreach(
+                fun({Bad, Reason}) ->
+                    ?assertEqual(
+                        {error, {invalid_emission, Reason}}, Send(emit, [Current, Bad, Current])
+                    ),
+                    ?assertEqual(ok, Send(check, Total)),
+                    ?assertEqual(History, events(Stream))
+                end,
+                [
+                    {maps:remove(schema_version, Current), invalid_event},
+                    {Current#{type := unknown}, {unknown_event_type, unknown}},
+                    {Current#{schema_version := 1}, {unexpected_schema_version, {credited, 1}, 3}},
+                    {Current#{schema_version := 4}, {unexpected_schema_version, {credited, 4}, 3}}
+                ]
+            ),
+            Monitor = monitor(process, Pid),
+            ?assertExit(_, Send(crash, undefined)),
+            ?assertMatch({badarith, _}, down(Monitor)),
+            ?assertEqual(History, events(Stream))
+        after
+            case is_process_alive(Pid) of
+                true -> gen_server:stop(Pid);
+                false -> ok
+            end
+        end,
+        Broken = es_contract_event_envelope:new(
+            Cmd, 4, 123, es_contract_event:new(credited, 1, invalid)
         ),
-        MissingModule = es_kernel_nonexistent_runtime_fixture,
-        lists:foreach(
-            fun(Domain) ->
-                ?assertError(
-                    {domain_module_unavailable, MissingModule, nofile},
-                    es_kernel_registry:register(Type, Domain)
-                ),
-                ?assertEqual({error, not_found}, es_kernel_registry:lookup(Type))
-            end,
-            [#{runtime => MissingModule}, #{runtime => erlang, module => MissingModule}]
+        {ok, 4} = es_kernel_store:append(?STORE, Stream, 3, [Broken]),
+        Failure = {upcast_failed, {credited, 2}, bad_amount},
+        ?assertMatch(
+            {error, {{normalization_failed, Stream, 4, Failure}, _}}, start_unlinked(Type, Id)
         ),
-        ?assertError(
-            {missing_domain_callbacks, es_kernel_aggregate, _},
-            es_kernel_registry:register(Type, #{runtime => es_kernel_aggregate})
+        ?assertEqual(
+            {error, {normalization_failed, Stream, 4, 3, Failure}},
+            es_projection:run_once(?STORE, ?MODULE, #{})
         ),
-        ?assertEqual({error, not_found}, es_kernel_registry:lookup(Type)),
-        ?assertError(
-            {missing_domain_callbacks, es_kernel_test_runtime, _},
-            es_kernel_registry:register(Type, #{runtime => erlang, module => es_kernel_test_runtime})
-        ),
-        ?assertEqual({error, not_found}, es_kernel_registry:lookup(Type)),
-        Domain = domain(),
-        ?assertEqual(ok, es_kernel_registry:register(Type, Domain)),
-        ?assertEqual(ok, es_kernel_registry:register(Type, Domain)),
-        ?assertEqual({ok, Domain}, es_kernel_registry:lookup(Type)),
-        ?assertError(
-            {already_registered, {Type, Domain}},
-            es_kernel_registry:register(Type, Domain#{initial := 20})
-        ),
-        ?assertError(
-            {already_registered, {Type, Domain}},
-            es_kernel_registry:register(Type, #{runtime => MissingModule})
-        ),
-        ?assertEqual({ok, Domain}, es_kernel_registry:lookup(Type))
+        ?assertEqual(History ++ [Broken], events(Stream))
     end).
 
-native_registration_test() ->
-    Type = es_kernel_native_runtime_test,
-    with_registration(Type, fun() ->
-        Domain = #{runtime => erlang, module => bank_account_aggregate},
-        ?assertEqual(ok, es_kernel_registry:register(Type, Domain)),
-        ?assertEqual(ok, es_kernel_registry:register(Type, Domain)),
-        ?assertEqual({ok, Domain}, es_kernel_registry:lookup(Type))
+failure_lifecycle_test() ->
+    ok = es_kernel_registry:register(?TYPE, #{domain => domain()}),
+    ok = es_kernel_registry:register(init_failure, #{domain => (domain())#{fail => init}}),
+    ok = es_kernel_registry:register(apply_failure, #{domain => (domain())#{fail => apply}}),
+    with_store(fun() ->
+        Id = make_ref(),
+        ?assertEqual({error, {runtime_failure, timeout}}, start_unlinked(init_failure, Id)),
+        {ok, Pid} = start_unlinked(?TYPE, Id),
+        Ref = monitor(process, Pid),
+        ?assertEqual(
+            {error, {runtime_failure, {execution_failed, trap}}}, execute(Pid, Id, fail, undefined)
+        ),
+        ?assertEqual(normal, down(Ref)),
+        ?assertEqual([], events({?TYPE, Id})),
+        Stream = {apply_failure, Id},
+        Cmd = es_contract_command_envelope:new(Stream, es_contract_command:new(credit, 1, 2)),
+        {ok, Writer} = start_unlinked(apply_failure, Id),
+        Monitor = monitor(process, Writer),
+        ?assertExit(_, es_kernel_aggregate:execute(Writer, Cmd)),
+        ?assertMatch({{runtime_failure, timeout}, _}, down(Monitor)),
+        ?assertMatch({error, {{runtime_failure, timeout}, _}}, start_unlinked(apply_failure, Id)),
+        ?assertMatch([#{data := #{payload := {credit, 6}}}], events(Stream))
     end).
+
+start_unlinked(Type, Id) ->
+    gen_server:start(es_kernel_aggregate, {Type, Id, ?STORE, #{}}, []).
+
+down(Ref) ->
+    receive
+        {'DOWN', Ref, process, _, Reason} -> Reason
+    after 1000 -> error(worker_still_alive)
+    end.
 
 domain() ->
-    #{
-        runtime => es_kernel_test_runtime,
-        initial => 10,
-        step => 3,
-        event_type => <<"balance_changed">>
-    }.
+    #{runtime => es_kernel_test_runtime, initial => 10, step => 3}.
 
 execute(Pid, Id, Type, Payload) ->
     es_kernel_aggregate:execute(Pid, envelope(Id, Type, Payload)).
@@ -194,14 +250,6 @@ with_aggregate(Id, Options, Fun) ->
         Fun(Pid)
     after
         gen_server:stop(Pid)
-    end.
-
-with_registration(Type, Fun) ->
-    ?assertEqual({error, not_found}, es_kernel_registry:lookup(Type)),
-    try
-        Fun()
-    after
-        persistent_term:erase({es_kernel_registry, type_to_domain, Type})
     end.
 
 with_store(Fun) ->

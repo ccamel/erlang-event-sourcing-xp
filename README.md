@@ -129,11 +129,23 @@ Store backends also assign a monotonically increasing global `position`, separat
 from the event map, for projections and global replay. Positions need not be
 contiguous (for example after a PostgreSQL rollback).
 
-Events receive an opaque, random 128-bit binary `id` from
-`crypto:strong_rand_bytes/1` before persistence. `{StreamId, Sequence}` remains
-the stream storage key. When replaying events stored with the former `event_id`
-field, the bundled backends expose the same value as `id` without rewriting the
-stored event.
+Each journal record has exactly three parts:
+
+- `headers`: a fresh 128-bit `id`, `stream_id` (`{AggregateType, Id}`), positive
+  `sequence`, originating `command_id` and `recorded_at` in Unix milliseconds.
+- `metadata`: the application map copied from the command, unchanged.
+- `data`: a domain event created with `es_contract_event:new(Type, Version, Payload)`.
+  The producer supplies the version, independently of the command version.
+
+Use `es_contract_event_envelope:new(CommandEnvelope, Sequence, RecordedAt, Event)`
+for direct writes. Raw reads keep the original event, including its version.
+`{StreamId, Sequence}` remains the storage key.
+
+**Journal format break:** stop the host and back up its data before switching.
+Use a fresh journal and separate snapshots and checkpoints, or convert offline
+with an explicit mapping for all required fields. Old flat events and split
+File logs are rejected, never migrated on startup. Do not reuse a PostgreSQL
+volume containing the previous schema. Roll back code and matching data together.
 
 **Required Callbacks:**
 
@@ -141,18 +153,18 @@ stored event.
 % Atomically compares the stream version and appends a contiguous batch
 -callback append(StreamId, ExpectedSequence, Events) ->
     {ok, NewSequence} | {error, Reason}
-    when StreamId :: es_contract_event:stream_id(),
-         ExpectedSequence :: es_contract_event:sequence(),
-         Events :: [es_contract_event:t()],
-         NewSequence :: es_contract_event:sequence(),
+    when StreamId :: es_contract_stream:id(),
+         ExpectedSequence :: es_contract_aggregate:revision(),
+         Events :: [es_contract_event_envelope:t()],
+         NewSequence :: es_contract_aggregate:revision(),
          Reason :: term().
 
 % Replays events for one stream in sequence order
 -callback fold(StreamId, FoldFun, Acc0, Range) ->
     {ok, Acc1} | {error, Reason}
-    when StreamId :: es_contract_event:stream_id(),
+    when StreamId :: es_contract_stream:id(),
          FoldFun :: fun(
-             (Event :: es_contract_event:t(),
+             (Event :: es_contract_event_envelope:t(),
               Sequence :: es_contract_event:sequence(),
               AccIn) -> AccOut
          ),
@@ -167,7 +179,7 @@ stored event.
 -callback fold_all(FoldFun, Acc0, Range) ->
     {ok, Acc1} | {error, Reason}
     when FoldFun :: fun(
-             (Event :: es_contract_event:t(),
+             (Event :: es_contract_event_envelope:t(),
               Position :: es_contract_event_store:position(),
               AccIn) -> AccOut
          ),
@@ -246,8 +258,13 @@ earlier events to the domain state.
 -callback event_filter(Event) -> boolean().
 ```
 
-`event_filter/1` is optional. If omitted, the projection is interested in all
-events. Projection state is opaque to the runtime: it can be an in-memory view,
+`event_filter/1` is optional. It selects raw envelopes before normalization,
+for example by `headers.stream_id` or `data.type`. Register every selected
+aggregate type. Both modes deliver current `data` with the stored headers,
+metadata and global position. A normalization error includes the stream,
+sequence and position and never advances the checkpoint over that event.
+
+Projection state is opaque to the runtime: it can be an in-memory view,
 a repository or database session, a graph or column-store client, batching or
 caching state, or any other context needed to maintain a derived, rebuildable,
 query-oriented view. Projections are not intended for arbitrary reactions such
@@ -383,7 +400,7 @@ The _aggregate_ is implemented as a [gen_server](https://www.erlang.org/doc/apps
 The core idea is to separate domain behavior from infrastructure:
 
 - 🧩 **Domain implementation** — an Erlang module implementing `es_contract_aggregate`, or a domain executed by a module implementing `es_contract_domain`.
-- ⚙️ **`es_kernel_domain`** — dispatches the common `init`, command, event, and event-type operations to the selected runtime.
+- ⚙️ **`es_kernel_domain`** — dispatches initialization, command decisions and event application to the selected runtime.
 - 🚦 [`gen_server`](https://www.erlang.org/doc/apps/stdlib/gen_server.html) — the OTP mechanism that provides lifecycle management and message orchestration.
 
 The `aggregate` provides:
@@ -418,7 +435,7 @@ sequenceDiagram
     AggMgr -) Agg: forward envelope without waiting
     Agg ->> Agg: check command ID, then expected revision
     Agg ->> DomainModule: handle_command(Data, State)
-    Agg ->> Agg: persist_events(Store, Events)
+    Agg ->> Agg: validate current versions, then append envelopes
 
     loop For each Event
         Agg ->> DomainModule: apply_event(Event, State)
@@ -431,45 +448,48 @@ sequenceDiagram
 
 #### Domain runtimes
 
-`es_kernel` has no WebAssembly dependency. Native Erlang domains keep their
-`es_contract_aggregate` callbacks and register with an explicit descriptor:
+Register a domain and its event catalogue together at startup:
 
 ```erlang
-es_kernel_registry:register(
-    bank_account,
-    #{runtime => erlang, module => bank_account_aggregate}
-).
+ok = es_kernel_registry:register(bank_account, #{
+    domain => #{runtime => erlang, module => bank_account_aggregate}
+}).
 ```
 
-External runtimes implement `es_contract_domain` with four callbacks:
+Omitting `event_schema` accepts only V1 for any valid event type. To evolve
+payloads, add `event_schema => Provider` to the declaration. The provider
+implements `es_contract_event_schema`: `versions/0` lists every readable type
+and its current positive version, including retired types. `upcast/1` takes
+one historical event and returns `{ok, NextPayload}` or `{error, Reason}`.
+The kernel preserves the type and increments the version one step at a time.
+Only replay and projection delivery upcast. An invalid, unknown or non-current
+emission prevents the entire batch from being appended.
+
+`es_kernel_registry:domain/1` and `event_schema/1` resolve independently.
+A declaration without `domain` is read-only. Unknown types have no fallback.
+Validation failures return `{error, Reason}`. Identical registrations are
+idempotent; conflicting ones fail even under concurrent startup. Declarations
+last for the VM lifetime. Keep provider, runtime and guest code immutable.
+
+Native `es_contract_aggregate` callbacks return state from `init/0` and
+`apply_event/2`, and `{accepted, Events}` or `{rejected, Reason}` from
+`handle_command/2`. An empty accepted list is a successful no-op. Only the
+versioned messages reach the domain. Native exceptions propagate through OTP.
+
+External domains set `domain => #{runtime => RuntimeModule, ...}` and implement
+`es_contract_domain`. Start their dependencies explicitly. Each callback takes
+the descriptor first and distinguishes a result from an execution failure:
 
 ```erlang
-init(Descriptor) -> State.
-handle_command(Descriptor, Command, State) -> {ok, Events} | {error, Reason}.
-apply_event(Descriptor, Event, State) -> NewState.
-event_type(Descriptor, Event) -> EventType.
+init(Descriptor) -> {ok, State} | {error, Failure}.
+handle_command(Descriptor, Command, State) -> {ok, Decision} | {error, Failure}.
+apply_event(Descriptor, Event, State) -> {ok, NewState} | {error, Failure}.
 ```
 
-Register them with `#{runtime => RuntimeModule, ...}`. The complete descriptor is
-passed to every callback; fields other than `runtime` belong to that runtime.
-Adding a runtime requires no new branch in the kernel. Runtime applications and
-their dependencies must be started explicitly or declared by the consuming OTP
-application. Runtime modules are trusted deployment configuration, not user input.
-
-Registration checks that the selected module is available and exports every
-required callback before publishing a new descriptor. Invalid descriptors raise
-`{invalid_domain_descriptor, Descriptor}`; unavailable modules raise
-`{domain_module_unavailable, Module, Reason}`; incomplete implementations raise
-`{missing_domain_callbacks, Module, MissingCallbacks}`. Identical registrations
-are idempotent; a different descriptor for an existing type is rejected.
-
-The kernel retains persistence, replay, snapshots and supervision. Decisions must
-have no domain side effects; initialization and event application must be pure
-and deterministic. The runtime validates its guest results and owns execution
-limits and cleanup. Command rejection or execution failure returns `{error, Reason}`
-without appending events. Initialization and event-application failures must raise,
-not become state or silently skip events. A registered runtime and compatible
-domain code remain necessary for rehydration, even when a snapshot exists.
+A business rejection returns `{error, Reason}` to the caller. A failed decision
+returns `{error, {runtime_failure, Failure}}` and stops the worker. Neither case
+publishes events. Failure to initialize or replay prevents activation. Failure
+to apply after append stops the worker without rolling back the committed batch.
 
 #### WASM domains
 
@@ -484,13 +504,13 @@ A QuickJS domain receives its module path from deployment configuration:
 {ok, QjsModule} = application:get_env(es_xp, qjs_module),
 es_kernel_registry:register(
     promotion_campaign,
-    #{
+    #{domain => #{
         runtime => es_runtime_wasm_qjs,
         module => QjsModule,
         source => filename:join(code:priv_dir(es_xp), "promotion_campaign.js"),
         timeout => 5000,
         limits => #{fuel => infinity, max_memory_pages => 4096}
-    }
+    }}
 ).
 ```
 
@@ -504,8 +524,12 @@ adapter nor its WASM dependency. Configure `wasm_scratch_dir` under the
 
 The JavaScript program exposes `main(input)` and handles three operations:
 
-`init` returns initial state, `decide` returns events or an error, and `apply`
-rebuilds state from an event. Inputs and outputs are JSON. Each call receives a
+`init` and `apply` return `{"state": ...}`. `decide` returns `{"accepted": [...]}`
+or `{"rejected": ...}`. Both message kinds have exactly `type`, `schema_version`
+and `payload`. Types travel as strings; emitted types remain binaries. Supply
+JSON values with UTF-8 binary keys and strings, safe integers, nonintegral
+floats, lists, maps, booleans or `null`. A lossy conversion is an execution
+failure, not a rejection. Each call receives a
 fresh WASM instance, a private read-only directory, deterministic random input,
 no network, a memory limit, and a process-level deadline.
 
@@ -523,7 +547,7 @@ rebar3 shell < apps/es_xp/examples/demo_wasm_promotion.script
 
 A runtime implements `es_contract_domain`; the Erlang kernel keeps event
 persistence, replay, snapshots and supervision. The WASM guest operations are
-`init`, `decide` and `apply`, with event typing handled by the adapter. All WASM
+`init`, `decide` and `apply`, with explicit versioned events. All WASM
 rows use [erlang_wasm](https://github.com/benoitc/erlang_wasm): an AssemblyScript
 guest would expose the domain ABI directly, while QuickJS, Lua and CPython host
 a language runtime inside the guest.
@@ -709,8 +733,8 @@ balances.
 
 `compose.yaml` starts PostgreSQL and configures the release to use
 `es_store_postgres` for events and snapshots. Its named `postgres_data` volume
-survives container recreation and `docker compose down`; remove it only with
-`docker compose down -v`.
+survives container recreation and `docker compose down`. Use a new Compose
+project name for a clean journal rather than deleting existing data.
 
 Connection settings are supplied through `POSTGRES_DB`, `POSTGRES_USER`, and
 `POSTGRES_PASSWORD`, each defaulting to `es_xp`.
