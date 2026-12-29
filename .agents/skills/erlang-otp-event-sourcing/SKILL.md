@@ -37,9 +37,9 @@ description: Implements and reviews Erlang/OTP event-sourced aggregates, process
 7. Verify with the project commands supported by the checkout. Run the narrowest relevant checks first, then run formatting, linting, and the full test suite when available:
 
 ```bash
-rebar3 fmt --check
-rebar3 lint
-rebar3 eunit
+just fmt-check
+just lint
+just test
 ```
 
-If `rebar3 fmt --check` reports formatting changes, run `rebar3 fmt` and repeat the check. Do not commit unless explicitly requested.
+If `just fmt-check` reports formatting changes, run `just fmt` and repeat the check. Commit verified changes according to the conventional-commits skill.

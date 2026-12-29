@@ -41,7 +41,8 @@ The repository's `commitlint.config.mjs` is the executable authority for permitt
 - Separate unrelated formatting, renaming and mechanical changes. Keep contract changes and their required adaptations together when separating them would break the build.
 - Never accumulate unrelated changes into a final catch-all commit.
 - Implement one coherent change at a time.
-- Verify and commit each completed change before starting the next.
+- Verify and commit each completed change without waiting for an explicit request, unless the user instructs otherwise.
+- Commit each completed change before starting the next.
 - A file may legitimately appear in several successive commits.
 - Never defer commit organization until the end of a task.
 - Review the staged diff before every commit.
