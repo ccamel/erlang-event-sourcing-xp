@@ -1,10 +1,14 @@
-const codeScopes = [
+const libraryScopes = [
   'contract', 'kernel', 'runtime', 'runtime_wasm', 'projection', 'store',
-  'store_ets', 'store_file', 'store_mnesia', 'store_postgres', 'xp', 'demo',
+  'store_ets', 'store_file', 'store_mnesia', 'store_postgres',
 ];
 const types = ['feat', 'fix', 'perf', 'refactor', 'test', 'docs', 'style', 'build', 'ci', 'chore'];
+const exampleTypes = types.filter((type) => type !== 'feat');
 const scopeTypes = {
-  ...Object.fromEntries(codeScopes.map((scope) => [scope, types])),
+  ...Object.fromEntries(libraryScopes.map((scope) => [scope, types])),
+  xp: exampleTypes,
+  demo: exampleTypes,
+  bench: ['test', 'build', 'docs'],
   readme: ['docs'],
   deps: ['build'],
   'deps-dev': ['build'],

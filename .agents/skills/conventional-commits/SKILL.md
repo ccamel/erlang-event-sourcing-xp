@@ -13,7 +13,8 @@ Use `type(scope): subject` in English, with a lowercase scope and an imperative 
 
 Choose the type for the change's effect, not its files:
 
-- `feat`: new user-visible capability; `fix`: bug fix; `perf`: performance improvement.
+- `feat`: reserve for a new capability available to library consumers. A new developer command, benchmark, example or demo is not a library feature.
+- `fix`: bug fix; `perf`: performance improvement.
 - `refactor`: behavior-preserving restructuring; `test`: tests; `docs`: documentation; `style`: formatting only.
 - `build`: build system, tooling, or dependency changes; `ci`: CI configuration; `chore`: maintenance that does not fit another type.
 
@@ -21,8 +22,10 @@ Choose one scope matching the primary affected area:
 
 - `contract`: shared domain, runtime and storage contracts, including the planned `es_contract` OTP application.
 - `kernel`: execution, orchestration and lifecycle; `runtime`: runtime abstraction and integration; `runtime_wasm`: the WASM runtime implementation.
-- `projection`, `store`, `store_ets`, `store_file`, `store_mnesia`, `store_postgres`, `xp`, `demo`: projections, storage abstraction and individual backends, example application, and browser demo. `store_postgres` corresponds to `apps/es_store_postgres`.
-- These code scopes accept any type appropriate to the change.
+- `projection`, `store`, `store_ets`, `store_file`, `store_mnesia`, `store_postgres`: projections, storage abstraction and individual backends. `store_postgres` corresponds to `apps/es_store_postgres`.
+- Only these library scopes allow `feat`. Check the consumer-facing effect even when the scope permits it.
+- `xp`, `demo`: example application and browser demo (all types except `feat`).
+- `bench`: use `test(bench)` for benchmark infrastructure, workloads, measurements and verification; `build(bench)` for integration with development tooling such as rebar3 and just; `docs(bench)` for instructions and performance reports. Use this scope rather than the scope of the library being measured.
 - `readme`: README documentation (`docs`).
 - `deps`, `deps-dev`: production and development dependencies (`build`).
 - `docker`, `just`, `nix`: build and development tooling (`build` or `chore`).
