@@ -12,8 +12,7 @@
     handle_continue/2,
     handle_cast/2,
     code_change/3,
-    terminate/2,
-    execute/2
+    terminate/2
 ]).
 
 -export_type([options/0, rehydration_error/0]).
@@ -30,7 +29,8 @@
     identity :: es_contract_aggregate:identity(),
     domain :: es_contract_domain:descriptor(),
     schema :: es_kernel_event_schema:t(),
-    options :: options()
+    options :: options(),
+    incarnation :: es_kernel_incarnation:t()
 }).
 
 -type context() :: #context{}.
@@ -76,25 +76,6 @@ start_link(Instance, Identity, {Options, Notify}) when is_reference(Notify) ->
 start_link(Instance, Identity, Options) ->
     gen_server:start_link(?MODULE, {Instance, Identity, Options, undefined}, []).
 
--doc """
-Executes a command on an aggregate process.
-
-Waits for the outcome, not for post-commit materialization. A lost reply
-does not rule out publication. Never retry the decision automatically.
-""".
--spec execute(pid(), es_contract_command_envelope:t()) -> es_contract_command_outcome:t().
-execute(Pid, Envelope) ->
-    case es_contract_command_envelope:validate(Envelope) of
-        ok ->
-            Request = gen_server:send_request(Pid, Envelope),
-            case gen_server:receive_response(Request, infinity) of
-                {reply, Outcome} -> Outcome;
-                {error, {Reason, _}} -> {unknown, {transmission, Reason}}
-            end;
-        {error, Reason} ->
-            {failed, {invalid_command_envelope, Reason}}
-    end.
-
 -spec init({es_kernel_instance:t(), es_contract_aggregate:identity(), options(), notify()}) ->
     {ok, context(), {continue, {activate, notify()}}} | {stop, term()}.
 init({Instance, {Type, _} = Identity, Options, Notify}) ->
@@ -107,7 +88,8 @@ init({Instance, {Type, _} = Identity, Options, Notify}) ->
             identity = Identity,
             domain = Domain,
             schema = Schema,
-            options = Normalized
+            options = Normalized,
+            incarnation = es_kernel_incarnation:new()
         },
         {ok, Context, {continue, {activate, Notify}}}
     else
@@ -210,21 +192,43 @@ evolve(Domain, Event, State, Sequence) ->
     | {stop, normal, es_contract_command_outcome:t(), state()}.
 
 -spec handle_call
-    (ready, gen_server:from(), state()) -> {reply, ok, state(), timeout()};
-    (es_contract_command_envelope:t(), gen_server:from(), state()) -> command_result().
-handle_call(ready, _, State) ->
-    reply(ok, State);
-handle_call(
-    #{headers := #{aggregate := Target}}, _, #state{context = #context{identity = Stream}} = State
+    (discover, gen_server:from(), state()) ->
+        {reply, es_kernel_incarnation:t(), state(), timeout()};
+    ({retire, es_kernel_instance:id()}, gen_server:from(), state()) ->
+        {stop, normal, retired, state()}
+        | {reply, {error, kernel_instance_changed}, state(), timeout()};
+    (
+        {execute, es_kernel_incarnation:id(), es_contract_command_envelope:t()},
+        gen_server:from(),
+        state()
+    ) ->
+        command_result().
+handle_call(discover, _, #state{context = Context} = State) ->
+    reply(Context#context.incarnation, State);
+handle_call({retire, InstanceId}, _, #state{context = Context} = State) ->
+    case es_kernel_instance:id(Context#context.instance) of
+        InstanceId ->
+            ok = es_kernel_incarnation:retire(Context#context.incarnation),
+            {stop, normal, retired, State};
+        _ ->
+            reply({error, kernel_instance_changed}, State)
+    end;
+handle_call({execute, Id, Envelope}, _, #state{context = Context} = State) ->
+    case es_kernel_incarnation:id(Context#context.incarnation) of
+        Id -> command(Envelope, State);
+        _ -> reply({failed, incarnation_mismatch}, State)
+    end.
+
+command(
+    #{headers := #{aggregate := Target}}, #state{context = #context{identity = Stream}} = State
 ) when Target =/= Stream ->
     reply({failed, {aggregate_identity_mismatch, Stream, Target}}, State);
-handle_call(
-    #{headers := #{id := CommandId} = Headers} = Envelope,
-    _From,
-    #state{context = Context, materialization = Current} = State
+command(
+    #{headers := #{id := CommandId, aggregate := Stream} = Headers} = Envelope,
+    #state{context = #context{identity = Stream} = Context, materialization = Current} = State
 ) ->
     Revision = Current#materialization.revision,
-    case es_kernel_store:command_committed(store(Context), Context#context.identity, CommandId) of
+    case es_kernel_store:command_committed(store(Context), Stream, CommandId) of
         {ok, true} ->
             reply(already_committed, State);
         {ok, false} ->
@@ -249,7 +253,7 @@ inactivity_timeout(#state{context = #context{options = #{inactivity_timeout := T
 reply(Outcome, State) ->
     {reply, Outcome, State, inactivity_timeout(State)}.
 
-%% Startup continuations precede every request, including readiness probes.
+%% Startup continuations precede every request, including discovery.
 %% Carry the reply alias only until admission and replay are complete.
 -spec handle_continue
     ({activate | rehydrate, notify()}, context()) ->
@@ -317,6 +321,7 @@ handle_info(timeout, #state{context = Context, materialization = Current} = Stat
     logger:info("Passivating aggregate ~p at revision ~p", [
         Context#context.identity, Current#materialization.revision
     ]),
+    ok = es_kernel_incarnation:retire(Context#context.incarnation),
     {stop, normal, State};
 handle_info(_Info, State) ->
     {noreply, State, inactivity_timeout(State)}.

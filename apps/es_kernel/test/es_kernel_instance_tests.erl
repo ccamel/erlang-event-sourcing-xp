@@ -124,7 +124,7 @@ invalid_parent() ->
     ?assertEqual(normal, down(Ref)),
     ?assertEqual({activation_failed, invalid_parent}, await(activation)),
     ?assertMatch(
-        {error, {invalid_option, snapshot_timeout, 0}},
+        {error, {activation_failed, {invalid_option, snapshot_timeout, 0}}},
         es_kernel_fixture:worker(Identity, #{snapshot_timeout => 0})
     ),
     ?assertEqual(0, atomics:get(Counters, 1)).
@@ -168,15 +168,17 @@ close_first() ->
         )
     ),
     ?assertEqual(
-        {failed, {resolution_failed, kernel_closing}},
-        es_kernel_mgr_aggregate:dispatch(I, command(Id))
+        {error, kernel_closing},
+        es_kernel_mgr_aggregate:resolve(es_kernel_instance:id(I), Id, infinity)
     ),
     ?assertEqual({failed, kernel_unavailable}, es_kernel:dispatch(command(Id))).
 
 admit_first() ->
     I = current(),
     {_, {_, _, Counters}} = Id = identity(replay),
-    Req = gen_server:send_request(es_kernel_mgr_aggregate, {dispatch, I, command(Id)}),
+    Req = gen_server:send_request(
+        es_kernel_mgr_aggregate, {resolve, es_kernel_instance:id(I), Id, infinity}
+    ),
     Worker = await(replay),
     Sup = es_kernel_instance:aggregate_sup(I),
     ?assertEqual({parent, Sup}, process_info(Worker, parent)),
@@ -184,7 +186,7 @@ admit_first() ->
     ok = es_kernel_instance:close(I),
     Worker ! proceed,
     ?assertEqual(
-        {reply, {failed, {resolution_failed, kernel_closing}}},
+        {reply, {error, kernel_closing}},
         gen_server:receive_response(Req, 1000)
     ),
     ?assertEqual(1, atomics:get(Counters, 1)),
@@ -221,8 +223,8 @@ succession() ->
     ?assertEqual(New, current()),
     {_, {_, _, Counters}} = Id = identity(none),
     ?assertEqual(
-        {failed, {resolution_failed, kernel_instance_changed}},
-        es_kernel_mgr_aggregate:dispatch(Old, command(Id))
+        {error, kernel_instance_changed},
+        es_kernel_mgr_aggregate:resolve(es_kernel_instance:id(Old), Id, infinity)
     ),
     ?assertEqual(0, atomics:get(Counters, 1)),
     ?assertEqual(accepted_noop, es_kernel:dispatch(command(Id))).
@@ -283,8 +285,7 @@ lose(Which, Stage) ->
     _ = down(Ref),
     normal = down(Sender),
     case {Stage, await(outcome)} of
-        {decision, {unknown, {transmission, _}}} -> ok;
-        {replay, {unknown, {transmission, _}}} -> ok;
+        {decision, {unknown, {transmission, {worker_down, _}}}} -> ok;
         {replay, {failed, {resolution_failed, _}}} -> ok
     end,
     ok = application:start(es_kernel),

@@ -95,18 +95,15 @@ version(Fun) ->
 add_and_recover() ->
     Id = erlang:unique_integer([positive]),
     Stream = {?TYPE, Id},
-    Send = fun(Pid, Type, Payload) ->
-        es_kernel_aggregate:execute(
-            Pid,
-            es_contract_command_envelope:new(Stream, es_contract_command:new(Type, 1, Payload))
-        )
+    Envelope = fun(Type, Payload) ->
+        es_contract_command_envelope:new(Stream, es_contract_command:new(Type, 1, Payload))
     end,
     {ok, Writer} = es_kernel_fixture:worker(Stream, #{snapshot_interval => 1}),
-    ?assertEqual({committed, 1}, Send(Writer, add, 5)),
-    ?assertEqual({committed, 2}, Send(Writer, add, 7)),
-    ?assertEqual(accepted_noop, Send(Writer, check, 12)),
+    ?assertEqual({committed, 1}, es_kernel:dispatch(Envelope(add, 5))),
+    ?assertEqual({committed, 2}, es_kernel:dispatch(Envelope(add, 7))),
+    ?assertEqual(accepted_noop, es_kernel:dispatch(Envelope(check, 12))),
     ok = gen_server:stop(Writer),
     {ok, Reader} = es_kernel_fixture:worker(Stream, #{}),
-    ?assertEqual(accepted_noop, Send(Reader, check, 12)),
+    ?assertEqual(accepted_noop, es_kernel:dispatch(Envelope(check, 12))),
     ok = gen_server:stop(Reader),
     Stream.

@@ -23,6 +23,7 @@ suite_test_() ->
         {"corrupt lookup retires the worker", fun corrupt_lookup/0},
         {"confirmation precedes evolution which precedes the next decision",
             fun blocked_evolution/0},
+        {"resolver loss after send preserves execution and admission", fun lost_resolver/0},
         {"death after publication before reply", fun lost_reply/0},
         {"death after reply before evolution", fun lost_materialization/0}
     ],
@@ -113,9 +114,25 @@ native_command_boundary() ->
     ?assertEqual(Metadata, maps:get(metadata, Event)),
     ?assertMatch(#{headers := #{command_id := <<42:128>>}}, Event).
 
-request(Envelope) ->
-    {ok, Instance} = es_kernel_instance:current(),
-    gen_server:send_request(es_kernel_mgr_aggregate, {dispatch, Instance, Envelope}).
+dispatch_async(Envelope) ->
+    Parent = self(),
+    spawn_link(fun() -> Parent ! {self(), es_kernel:dispatch(Envelope)} end).
+
+%% Observe arrival, not just caller startup: independent senders have no
+%% ordering guarantee. The worker is suspended or blocked at a barrier.
+dispatch_queued(Worker, Envelope) ->
+    Session = trace:session_create(?MODULE, self(), []),
+    try
+        1 = trace:process(Session, Worker, true, ['receive']),
+        Caller = dispatch_async(Envelope),
+        receive
+            {trace, Worker, 'receive', {'$gen_call', {Caller, _}, {execute, _, Envelope}}} ->
+                Caller
+        after 1000 -> error({missing_transmission, Caller})
+        end
+    after
+        trace:session_destroy(Session)
+    end.
 
 aggregate_dispatch_isolation() ->
     A = <<"a">>,
@@ -126,16 +143,15 @@ aggregate_dispatch_isolation() ->
     ok = sys:suspend(AggPid),
     {Deposit, Withdraw} =
         try
-            %% Send all three calls from one process so the router sees them in order.
-            DepositReq = request(cmd(deposit, A, #{amount => 50})),
-            WithdrawReq = request(cmd(withdraw, A, #{amount => 60})),
+            DepositReq = dispatch_queued(AggPid, cmd(deposit, A, #{amount => 50})),
+            WithdrawReq = dispatch_queued(AggPid, cmd(withdraw, A, #{amount => 60})),
             ?assertEqual({committed, 2}, es_kernel:dispatch(cmd(deposit, B, #{amount => 20}))),
             {DepositReq, WithdrawReq}
         after
             ok = sys:resume(AggPid)
         end,
-    ?assertEqual({reply, {committed, 2}}, gen_server:receive_response(Deposit, 1000)),
-    ?assertEqual({reply, {committed, 3}}, gen_server:receive_response(Withdraw, 1000)).
+    ?assertEqual({committed, 2}, await(Deposit)),
+    ?assertEqual({committed, 3}, await(Withdraw)).
 
 aggregate_passivation() ->
     Id = make_ref(),
@@ -173,32 +189,30 @@ aggregate_invalid_command() ->
     ).
 
 aggregate_survives_dead_worker() ->
-    Pid = whereis(es_kernel_mgr_aggregate),
     Id = make_ref(),
     {committed, 1} = es_kernel:dispatch(cmd(deposit, Id, #{amount => 100})),
     AggPid = agg_id(bank_account, Id),
     ok = sys:suspend(AggPid),
     Command = cmd(deposit, Id, #{amount => 10}),
-    Req = request(Command),
-    %% The manager has forwarded the request before handling this system call.
-    _ = sys:get_state(Pid, 1000),
-    exit(AggPid, kill),
-    ?assertEqual(
-        {reply, {unknown, {transmission, killed}}},
-        gen_server:receive_response(Req, 1000)
-    ),
+    Caller =
+        try
+            dispatch_queued(AggPid, Command)
+        after
+            exit(AggPid, kill)
+        end,
+    ?assertEqual({unknown, {transmission, {worker_down, killed}}}, await(Caller)),
 
     %% Next dispatch should start a fresh aggregate and succeed (rehydrated to previous balance)
     {committed, 2} = es_kernel:dispatch(cmd(deposit, Id, #{amount => 20})),
     ?assertState(agg_id(bank_account, Id), #{balance := 120}, 2).
 
-%% Exercise the real router and ETS journal. Faults are scoped to a unique
+%% Exercise public dispatch and the ETS journal. Faults are scoped to a unique
 %% stream. Count decisions separately from evolutions, including replay.
 fixture(Fault) ->
     Counters = atomics:new(2, []),
     Stream = {?MODULE, {self(), Counters, Fault}},
     Command = es_contract_command_envelope:new(Stream, es_contract_command:new(pair, 1, Counters)),
-    {whereis(es_kernel_mgr_aggregate), Stream, Command, Counters}.
+    {Stream, Command, Counters}.
 
 check(Stream, Total) ->
     es_contract_command_envelope:new(Stream, es_contract_command:new(check, 1, Total)).
@@ -250,10 +264,10 @@ barrier(Observer, Stage) ->
     after 2000 -> error({barrier_timeout, Stage})
     end.
 
-await(Stage) ->
+await(Tag) ->
     receive
-        {Stage, Worker} -> Worker
-    after 1000 -> error({missing_barrier, Stage})
+        {Tag, Value} -> Value
+    after 1000 -> error({missing_message, Tag})
     end.
 
 await_down(Ref, Expected) ->
@@ -263,13 +277,13 @@ await_down(Ref, Expected) ->
     end.
 
 resolution_failure() ->
-    {_, _, Command, Counters} = fixture(head_failure),
+    {_, Command, Counters} = fixture(head_failure),
     Failure = {rehydration_failed, {head_failed, {storage_failure, unavailable}}},
     ?assertEqual({failed, {resolution_failed, Failure}}, es_kernel:dispatch(Command)),
     ?assertEqual(0, atomics:get(Counters, 1)).
 
 rollback() ->
-    {_, {Type, Id} = Stream, Command, Counters} = fixture(rollback),
+    {{Type, Id} = Stream, Command, Counters} = fixture(rollback),
     accepted_noop = es_kernel:dispatch(check(Stream, 0)),
     Worker = agg_id(Type, Id),
     ?assertEqual({failed, {storage_failure, rolled_back}}, es_kernel:dispatch(Command)),
@@ -280,7 +294,7 @@ rollback() ->
     ?assertEqual(0, atomics:get(Counters, 2)).
 
 duplicate_at_append() ->
-    {_, Stream, Command, Counters} = fixture(duplicate),
+    {Stream, Command, Counters} = fixture(duplicate),
     Ref = monitor_ready(Stream),
     ?assertEqual(already_committed, es_kernel:dispatch(Command)),
     await_down(Ref, normal),
@@ -288,14 +302,14 @@ duplicate_at_append() ->
     assert_recovery(Stream, Command, Counters).
 
 invalid_batch() ->
-    {_, Stream, Command, _} = fixture(invalid_batch),
+    {Stream, Command, _} = fixture(invalid_batch),
     Ref = monitor_ready(Stream),
     ?assertEqual({failed, {invalid_batch, invalid_sequence}}, es_kernel:dispatch(Command)),
     await_down(Ref, normal),
     ?assertEqual({ok, 0}, es_store_ets:head(Stream)).
 
 corrupt_lookup() ->
-    {_, Stream, Command, Counters} = fixture(corrupt),
+    {Stream, Command, Counters} = fixture(corrupt),
     Ref = monitor_ready(Stream),
     ?assertEqual(
         {failed, {command_lookup_failed, {corrupted_event, unreadable}}},
@@ -310,30 +324,49 @@ monitor_ready({Type, Id} = Stream) ->
     monitor(process, agg_id(Type, Id)).
 
 blocked_evolution() ->
-    {Mgr, Stream, Command, Counters} = fixture(block_evolution),
+    {Stream, Command, Counters} = fixture(block_evolution),
     ?assertEqual({committed, 2}, es_kernel:dispatch(Command)),
     Worker = await(evolving),
     ?assertEqual({ok, 2}, es_store_ets:head(Stream)),
-    Req = request(check(Stream, 5)),
-    %% The manager has forwarded the next command to the blocked worker.
-    _ = sys:get_state(Mgr),
-    ?assertEqual(timeout, gen_server:wait_response(Req, 0)),
+    Caller = dispatch_queued(Worker, check(Stream, 5)),
+    receive
+        {Caller, Early} -> error({reply_before_evolution, Early})
+    after 0 -> ok
+    end,
     Worker ! proceed,
-    ?assertEqual({reply, accepted_noop}, gen_server:receive_response(Req, 1000)),
+    ?assertEqual(accepted_noop, await(Caller)),
+    ?assertEqual(2, atomics:get(Counters, 2)).
+
+lost_resolver() ->
+    {{Type, Id} = Stream, Command, Counters} = fixture(block_reply),
+    Caller = dispatch_async(Command),
+    Worker = await(published),
+    {Other, _, _} = fixture(block_reply),
+    ok = supervisor:terminate_child(es_kernel_resolution_sup, es_kernel_mgr_aggregate),
+    {ok, Admitted} =
+        try
+            Worker ! proceed,
+            ?assertEqual({committed, 2}, await(Caller)),
+            es_kernel_fixture:worker(Other, #{inactivity_timeout => infinity})
+        after
+            {ok, _} = supervisor:restart_child(es_kernel_resolution_sup, es_kernel_mgr_aggregate)
+        end,
+    ?assertEqual(accepted_noop, es_kernel:dispatch(check(Other, 0))),
+    ?assertEqual({ok, Admitted}, es_kernel_fixture:worker(Other, #{})),
+    assert_recovery(Stream, Command, Counters),
+    ?assertEqual(Worker, agg_id(Type, Id)),
     ?assertEqual(2, atomics:get(Counters, 2)).
 
 lost_reply() ->
-    {_, Stream, Command, Counters} = fixture(block_reply),
-    Req = request(Command),
+    {Stream, Command, Counters} = fixture(block_reply),
+    Caller = dispatch_async(Command),
     Worker = await(published),
     exit(Worker, kill),
-    ?assertEqual(
-        {reply, {unknown, {transmission, killed}}}, gen_server:receive_response(Req, 1000)
-    ),
+    ?assertEqual({unknown, {transmission, {worker_down, killed}}}, await(Caller)),
     assert_recovery(Stream, Command, Counters).
 
 lost_materialization() ->
-    {_, Stream, Command, Counters} = fixture(block_evolution),
+    {Stream, Command, Counters} = fixture(block_evolution),
     ?assertEqual({committed, 2}, es_kernel:dispatch(Command)),
     Worker = await(evolving),
     Ref = monitor(process, Worker),

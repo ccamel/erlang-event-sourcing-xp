@@ -53,25 +53,25 @@ aggregate_behaviour() ->
     ?assertState(Pid, #{balance := 0}, 0),
 
     ?assertEqual(
-        {committed, 1}, es_kernel_aggregate:execute(Pid, cmd(deposit, Id, #{amount => 100}))
+        {committed, 1}, es_kernel:dispatch(cmd(deposit, Id, #{amount => 100}))
     ),
     ?assertState(Pid, #{balance := 100}, 1),
 
     ?assertEqual(
-        {committed, 2}, es_kernel_aggregate:execute(Pid, cmd(deposit, Id, #{amount => 100}))
+        {committed, 2}, es_kernel:dispatch(cmd(deposit, Id, #{amount => 100}))
     ),
     ?assertState(Pid, #{balance := 200}, 2),
 
     ?assertEqual(
-        {committed, 3}, es_kernel_aggregate:execute(Pid, cmd(withdraw, Id, #{amount => 50}))
+        {committed, 3}, es_kernel:dispatch(cmd(withdraw, Id, #{amount => 50}))
     ),
     ?assertState(Pid, #{balance := 150}, 3).
 
 aggregate_passivation() ->
     {Id, Pid} = start_test_account(#{inactivity_timeout => 100}),
     Ref = monitor(process, Pid),
-    {committed, 1} = es_kernel_aggregate:execute(Pid, cmd(deposit, Id, #{amount => 100})),
-    {committed, 2} = es_kernel_aggregate:execute(Pid, cmd(withdraw, Id, #{amount => 25})),
+    {committed, 1} = es_kernel:dispatch(cmd(deposit, Id, #{amount => 100})),
+    {committed, 2} = es_kernel:dispatch(cmd(withdraw, Id, #{amount => 25})),
     ?assertState(Pid, #{balance := 75}, 2),
     await_stop(Ref),
 
@@ -84,15 +84,18 @@ aggregate_invalid_command() ->
     #{headers := Headers} = Deposit = cmd(deposit, Id, #{amount => 1}),
     ?assertMatch(
         {failed, {invalid_command_envelope, _}},
-        es_kernel_aggregate:execute(Pid, Deposit#{headers := maps:remove(id, Headers)})
+        es_kernel:dispatch(Deposit#{headers := maps:remove(id, Headers)})
     ),
+    Incarnation = gen_server:call(Pid, discover),
     ?assertEqual(
-        {failed, {aggregate_identity_mismatch, {bank_account, Id}, {bank_account, another}}},
-        es_kernel_aggregate:execute(Pid, cmd(deposit, another, #{amount => 100}))
+        {ok, {failed, {aggregate_identity_mismatch, {bank_account, Id}, {bank_account, another}}}},
+        es_kernel_incarnation:execute(
+            Incarnation, cmd(deposit, another, #{amount => 100}), infinity
+        )
     ),
     ?assertEqual(
         {rejected, insufficient_funds},
-        es_kernel_aggregate:execute(Pid, cmd(withdraw, Id, #{amount => 100}))
+        es_kernel:dispatch(cmd(withdraw, Id, #{amount => 100}))
     ).
 
 aggregate_revision_preconditions() ->
@@ -106,17 +109,13 @@ aggregate_revision_preconditions() ->
     First = At(0),
     Next = At(1),
     try
-        ?assertEqual({failed, {precondition_failed, 1, 0}}, es_kernel_aggregate:execute(Pid, Next)),
-        ?assertEqual({committed, 1}, es_kernel_aggregate:execute(Pid, First)),
-        ?assertEqual(already_committed, es_kernel_aggregate:execute(Pid, First)),
-        ?assertEqual(
-            {failed, {precondition_failed, 0, 1}}, es_kernel_aggregate:execute(Pid, At(0))
-        ),
-        ?assertEqual({committed, 2}, es_kernel_aggregate:execute(Pid, Next)),
-        ?assertEqual(
-            {failed, {precondition_failed, 1, 2}}, es_kernel_aggregate:execute(Pid, At(1))
-        ),
-        {committed, 3} = es_kernel_aggregate:execute(Pid, cmd(withdraw, Id, #{amount => 20})),
+        ?assertEqual({failed, {precondition_failed, 1, 0}}, es_kernel:dispatch(Next)),
+        ?assertEqual({committed, 1}, es_kernel:dispatch(First)),
+        ?assertEqual(already_committed, es_kernel:dispatch(First)),
+        ?assertEqual({failed, {precondition_failed, 0, 1}}, es_kernel:dispatch(At(0))),
+        ?assertEqual({committed, 2}, es_kernel:dispatch(Next)),
+        ?assertEqual({failed, {precondition_failed, 1, 2}}, es_kernel:dispatch(At(1))),
+        {committed, 3} = es_kernel:dispatch(cmd(withdraw, Id, #{amount => 20})),
         ?assertState(Pid, #{balance := 0}, 3)
     after
         gen_server:stop(Pid)
@@ -130,9 +129,9 @@ start_test_account(Options) ->
 aggregate_snapshot_creation() ->
     {Id, Pid} = start_test_account(#{snapshot_interval => 3}),
 
-    {committed, 1} = es_kernel_aggregate:execute(Pid, cmd(deposit, Id, #{amount => 100})),
-    {committed, 2} = es_kernel_aggregate:execute(Pid, cmd(deposit, Id, #{amount => 50})),
-    {committed, 3} = es_kernel_aggregate:execute(Pid, cmd(withdraw, Id, #{amount => 25})),
+    {committed, 1} = es_kernel:dispatch(cmd(deposit, Id, #{amount => 100})),
+    {committed, 2} = es_kernel:dispatch(cmd(deposit, Id, #{amount => 50})),
+    {committed, 3} = es_kernel:dispatch(cmd(withdraw, Id, #{amount => 25})),
     ?assertState(Pid, #{balance := 125}, 3),
 
     %% Snapshot should be saved at sequence 3 (3 % 3 == 0)
@@ -144,9 +143,9 @@ aggregate_snapshot_creation() ->
     ),
 
     %% Continue with more commands
-    {committed, 4} = es_kernel_aggregate:execute(Pid, cmd(deposit, Id, #{amount => 75})),
-    {committed, 5} = es_kernel_aggregate:execute(Pid, cmd(withdraw, Id, #{amount => 50})),
-    {committed, 6} = es_kernel_aggregate:execute(Pid, cmd(deposit, Id, #{amount => 100})),
+    {committed, 4} = es_kernel:dispatch(cmd(deposit, Id, #{amount => 75})),
+    {committed, 5} = es_kernel:dispatch(cmd(withdraw, Id, #{amount => 50})),
+    {committed, 6} = es_kernel:dispatch(cmd(deposit, Id, #{amount => 100})),
     ?assertState(Pid, #{balance := 250}, 6),
 
     %% Snapshot should now be at sequence 6 (6 % 3 == 0)
@@ -161,8 +160,8 @@ aggregate_snapshot_rehydration() ->
     StoreContext = es_kernel_fixture:store(),
 
     %% Process commands to create events and snapshots
-    {committed, 1} = es_kernel_aggregate:execute(Pid1, cmd(deposit, AggId, #{amount => 100})),
-    {committed, 2} = es_kernel_aggregate:execute(Pid1, cmd(deposit, AggId, #{amount => 200})),
+    {committed, 1} = es_kernel:dispatch(cmd(deposit, AggId, #{amount => 100})),
+    {committed, 2} = es_kernel:dispatch(cmd(deposit, AggId, #{amount => 200})),
     ?assertState(Pid1, #{balance := 300}, 2),
 
     %% Snapshot should exist at sequence 2
@@ -172,8 +171,8 @@ aggregate_snapshot_rehydration() ->
     ),
 
     %% Add more events after snapshot
-    {committed, 3} = es_kernel_aggregate:execute(Pid1, cmd(withdraw, AggId, #{amount => 50})),
-    {committed, 4} = es_kernel_aggregate:execute(Pid1, cmd(deposit, AggId, #{amount => 150})),
+    {committed, 3} = es_kernel:dispatch(cmd(withdraw, AggId, #{amount => 50})),
+    {committed, 4} = es_kernel:dispatch(cmd(deposit, AggId, #{amount => 150})),
     ?assertState(Pid1, #{balance := 400}, 4),
 
     %% A snapshot from an incompatible version must not replace the committed balance.
@@ -192,10 +191,10 @@ aggregate_retry_after_rehydration() ->
         Stream, es_contract_command:new(withdraw, 1, #{amount => 100}), #{expected_revision => 1}
     ),
     try
-        {committed, 1} = es_kernel_aggregate:execute(Pid, cmd(deposit, Id, #{amount => 100})),
-        {committed, 2} = es_kernel_aggregate:execute(Pid, Debit),
-        ?assertEqual(already_committed, es_kernel_aggregate:execute(Pid, Debit)),
-        {committed, 3} = es_kernel_aggregate:execute(Pid, cmd(deposit, Id, #{amount => 1})),
+        {committed, 1} = es_kernel:dispatch(cmd(deposit, Id, #{amount => 100})),
+        {committed, 2} = es_kernel:dispatch(Debit),
+        ?assertEqual(already_committed, es_kernel:dispatch(Debit)),
+        {committed, 3} = es_kernel:dispatch(cmd(deposit, Id, #{amount => 1})),
         ?assertState(Pid, #{balance := 1}, 3),
         ?assertMatch(
             {ok, #{headers := #{revision := 3}}},
@@ -206,10 +205,10 @@ aggregate_retry_after_rehydration() ->
     end,
     {ok, Rehydrated} = es_kernel_fixture:worker(Stream, #{}),
     try
-        ?assertEqual(already_committed, es_kernel_aggregate:execute(Rehydrated, Debit)),
+        ?assertEqual(already_committed, es_kernel:dispatch(Debit)),
         ?assertEqual(
             {rejected, insufficient_funds},
-            es_kernel_aggregate:execute(Rehydrated, cmd(withdraw, Id, #{amount => 2}))
+            es_kernel:dispatch(cmd(withdraw, Id, #{amount => 2}))
         ),
         ?assertMatch(
             {ok, [
@@ -226,13 +225,13 @@ aggregate_retry_after_rehydration() ->
 %% Test that a custom now_fun injected via options is used for event timestamps
 aggregate_custom_now_fun() ->
     Now = 1_234_567_890,
-    {AggId, Pid} = start_test_account(#{now_fun => fun() -> Now end}),
+    {AggId, _} = start_test_account(#{now_fun => fun() -> Now end}),
     StreamId = {bank_account, AggId},
     StoreContext = es_kernel_fixture:store(),
 
     %% Execute a command that will persist an event
     Command = (cmd(deposit, AggId, #{amount => 42}))#{metadata := #{timestamp => 0}},
-    ?assertEqual({committed, 1}, es_kernel_aggregate:execute(Pid, Command)),
+    ?assertEqual({committed, 1}, es_kernel:dispatch(Command)),
 
     %% Retrieve persisted events and assert the timestamp matches the injected Now
     {ok, Events} = es_kernel_store:read_stream(StoreContext, StreamId, {1, infinity}, 2),
@@ -259,13 +258,11 @@ lost_ack() ->
     Command = cmd(deposit, Id, #{amount => 17}),
     {ok, Writer} = es_kernel_fixture:worker({bank_account, Id}, #{}),
     Monitor = monitor(process, Writer),
-    ?assertEqual(
-        {unknown, {append, lost_ack}}, es_kernel_aggregate:execute(Writer, Command)
-    ),
+    ?assertEqual({unknown, {append, lost_ack}}, es_kernel:dispatch(Command)),
     await_stop(Monitor),
     {ok, Reader} = es_kernel_fixture:worker({bank_account, Id}, #{}),
     try
-        ?assertEqual(already_committed, es_kernel_aggregate:execute(Reader, Command)),
+        ?assertEqual(already_committed, es_kernel:dispatch(Command)),
         ?assertState(Reader, #{balance := 17}, 1)
     after
         gen_server:stop(Reader)
@@ -273,7 +270,7 @@ lost_ack() ->
 
 journal_loss() ->
     {Id, Pid} = start_test_account(#{}),
-    {committed, 1} = es_kernel_aggregate:execute(Pid, cmd(deposit, Id, #{amount => 1})),
+    {committed, 1} = es_kernel:dispatch(cmd(deposit, Id, #{amount => 1})),
     Monitor = monitor(process, Pid),
     exit(whereis(es_store_ets_sup), kill),
     await_stop(Monitor),
@@ -306,7 +303,10 @@ aggregate_concurrent_writers() ->
     Stream = {bank_account, Id},
     ?assertEqual({ok, Pid}, es_kernel_fixture:worker(Stream, #{})),
     Monitor = monitor(process, Pid),
-    Request = gen_server:send_request(Pid, cmd(deposit, Id, #{amount => 200})),
+    IncarnationId = es_kernel_incarnation:id(gen_server:call(Pid, discover)),
+    Request = gen_server:send_request(
+        Pid, {execute, IncarnationId, cmd(deposit, Id, #{amount => 200})}
+    ),
     receive
         {Ref, Pid} -> ok
     after 1000 -> error(worker_did_not_decide)
@@ -332,18 +332,18 @@ aggregate_retry_on_stale_writer() ->
     Debit = cmd(withdraw, Id, #{amount => 200}),
     {ok, 1} = external_append(0, deposited, Credit),
     %% The worker remains at revision zero. Membership alone answers every retry.
-    ?assertEqual(already_committed, es_kernel_aggregate:execute(Pid, Credit)),
+    ?assertEqual(already_committed, es_kernel:dispatch(Credit)),
     {ok, 2} = external_append(1, deposited, cmd(deposit, Id, #{amount => 100})),
     {ok, 3} = external_append(2, withdrawn, Debit),
     %% A decision on the stale state would reject the withdrawal.
-    ?assertEqual(already_committed, es_kernel_aggregate:execute(Pid, Debit)),
+    ?assertEqual(already_committed, es_kernel:dispatch(Debit)),
     {ok, 4} = external_append(3, deposited, cmd(deposit, Id, #{amount => 5})),
     %% Membership also wins over a stale precondition.
     Next = es_contract_command_envelope:new(
         Stream, es_contract_command:new(deposit, 1, #{amount => 1}), #{expected_revision => 4}
     ),
     {ok, 5} = external_append(4, deposited, Next),
-    ?assertEqual(already_committed, es_kernel_aggregate:execute(Pid, Next)),
+    ?assertEqual(already_committed, es_kernel:dispatch(Next)),
     ?assertEqual({ok, Pid}, es_kernel_fixture:worker(Stream, #{})),
     ?assertState(Pid, #{balance := 0}, 0),
     ?assertEqual({ok, 5}, es_store_ets:head(Stream)).
@@ -354,7 +354,7 @@ ignore_cast() ->
         gen_server:cast(Pid, cmd(deposit, Id, #{amount => 200})),
         ?assertEqual(
             {rejected, insufficient_funds},
-            es_kernel_aggregate:execute(Pid, cmd(withdraw, Id, #{amount => 1}))
+            es_kernel:dispatch(cmd(withdraw, Id, #{amount => 1}))
         ),
         ?assertEqual({ok, 0}, es_store_ets:head({bank_account, Id}))
     after
@@ -381,8 +381,8 @@ aggregate_event_context() ->
     ?assertMatch(<<_:128>>, NewCommandId),
     ?assertNotEqual(CommandId, NewCommandId),
     try
-        ?assertEqual({committed, 1}, es_kernel_aggregate:execute(Pid, Command)),
-        ?assertEqual({committed, 2}, es_kernel_aggregate:execute(Pid, NewCommand)),
+        ?assertEqual({committed, 1}, es_kernel:dispatch(Command)),
+        ?assertEqual({committed, 2}, es_kernel:dispatch(NewCommand)),
         {ok, [First, Second]} = es_kernel_store:read_stream(Store, Target, {1, infinity}, 3),
         #{headers := #{id := FirstId, command_id := CommandId}} = First,
         #{headers := #{id := SecondId, command_id := NewCommandId}} = Second,
@@ -395,10 +395,8 @@ aggregate_event_context() ->
         gen_server:stop(Pid),
         {ok, Rehydrated} = es_kernel_fixture:worker(Target, #{}),
         try
-            ?assertEqual(already_committed, es_kernel_aggregate:execute(Rehydrated, Command)),
-            {committed, 3} = es_kernel_aggregate:execute(
-                Rehydrated, cmd(withdraw, Id, #{amount => 84})
-            ),
+            ?assertEqual(already_committed, es_kernel:dispatch(Command)),
+            {committed, 3} = es_kernel:dispatch(cmd(withdraw, Id, #{amount => 84})),
             {ok, [ReplayedFirst, ReplayedSecond, _]} =
                 es_kernel_store:read_stream(Store, Target, {1, infinity}, 4),
             ?assertEqual([First, Second], [ReplayedFirst, ReplayedSecond])

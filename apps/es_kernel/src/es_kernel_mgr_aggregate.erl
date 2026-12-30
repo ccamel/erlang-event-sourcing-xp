@@ -1,38 +1,46 @@
 -module(es_kernel_mgr_aggregate).
 -moduledoc """
-Relay commands within one kernel instance. The local PID index is a cache:
-on a miss the original supervisor may already own a worker for that identity.
+Resolve identities within one kernel instance. This process never receives a
+command. Its monitored index is derived from the original supervisor's children;
+losing the index does not affect workers or established transmissions.
 """.
 
 -behaviour(gen_server).
--export([start_link/3, dispatch/2, init/1, handle_call/3, handle_cast/2, handle_info/2]).
+-export([start_link/3, resolve/3, init/1, handle_call/3, handle_cast/2, handle_info/2]).
+-export_type([resolution_error/0]).
 
+-type resolution_error() ::
+    interaction_timeout
+    | resolution_timeout
+    | {resolver_unavailable, term()}
+    | kernel_instance_changed
+    | kernel_closing
+    | {activation_failed, term()}
+    | {rehydration_failed, es_kernel_aggregate:rehydration_error()}
+    | {discovery_failed, term()}.
+-type identity() :: es_contract_aggregate:identity().
 -record(state, {
     id :: es_kernel_instance:id(),
     authority :: pid(),
     options :: es_kernel_aggregate:options(),
     resolution_timeout :: pos_integer(),
-    pids = #{} :: #{es_contract_aggregate:identity() => {pid(), reference()}},
-    requests :: gen_server:request_id_collection()
+    index = #{} :: #{identity() => {es_kernel_incarnation:t(), reference()}},
+    monitors = #{} :: #{reference() => identity()}
 }).
 
 -spec start_link(es_kernel_instance:id(), pid(), es_kernel_config:t()) -> gen_server:start_ret().
 start_link(Id, Authority, Config) ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, {Id, Authority, Config}, []).
 
--spec dispatch(es_kernel_instance:t(), es_contract_command_envelope:t()) ->
-    es_contract_command_outcome:t().
-dispatch(Instance, Envelope) ->
-    case whereis(?MODULE) of
-        undefined ->
-            {failed, {resolution_failed, {resolver_unavailable, noproc}}};
-        Manager ->
-            Request = gen_server:send_request(Manager, {dispatch, Instance, Envelope}),
-            case gen_server:receive_response(Request, infinity) of
-                {reply, Outcome} -> Outcome;
-                %% The relay may already have sent the command.
-                {error, {Reason, _}} -> {unknown, {transmission, Reason}}
-            end
+-spec resolve(es_kernel_instance:id(), es_contract_aggregate:identity(), es_kernel_deadline:t()) ->
+    {ok, es_kernel_incarnation:t()} | {error, resolution_error()}.
+resolve(InstanceId, Identity, Deadline) ->
+    Request = gen_server:send_request(?MODULE, {resolve, InstanceId, Identity, Deadline}),
+    Timeout = es_kernel_deadline:response_timeout(Deadline),
+    case gen_server:receive_response(Request, Timeout) of
+        {reply, Result} -> Result;
+        timeout -> {error, interaction_timeout};
+        {error, {Reason, _}} -> {error, {resolver_unavailable, Reason}}
     end.
 
 init({Id, Authority, #{aggregate_options := Options, resolution_options := Policy}}) ->
@@ -40,82 +48,60 @@ init({Id, Authority, #{aggregate_options := Options, resolution_options := Polic
         id = Id,
         authority = Authority,
         options = Options,
-        resolution_timeout = maps:get(resolution_timeout, Policy),
-        requests = gen_server:reqids_new()
+        resolution_timeout = maps:get(resolution_timeout, Policy)
     }}.
 
-handle_call({dispatch, Instance, #{headers := #{aggregate := Target}} = Envelope}, From, State) ->
+handle_call({resolve, Id, _, _}, _, #state{id = Bound} = State) when Id =/= Bound ->
+    {reply, {error, kernel_instance_changed}, State};
+handle_call({resolve, Id, Identity, Deadline}, _, #state{authority = Sup} = State) ->
     maybe
-        ok ?= bound(Instance, State),
-        {ok, Pid, Next} ?= resolve(Instance, Target, State),
-        forward(Instance, Target, Pid, Envelope, From, Next)
+        {ok, Instance} ?= es_kernel_instance:current(),
+        Id ?= es_kernel_instance:id(Instance),
+        Sup ?= es_kernel_instance:aggregate_sup(Instance),
+        false ?= es_kernel_deadline:expired(Deadline),
+        lookup(Instance, Identity, State)
     else
-        {error, Reason} -> {reply, {failed, {resolution_failed, Reason}}, State}
+        true -> {reply, {error, interaction_timeout}, State};
+        _ -> {reply, {error, kernel_closing}, State}
     end.
 
-bound(Instance, #state{id = Id, authority = Authority}) ->
-    case
-        es_kernel_instance:id(Instance) =:= Id andalso
-            es_kernel_instance:aggregate_sup(Instance) =:= Authority
-    of
-        true -> open(Instance);
-        false -> {error, kernel_instance_changed}
-    end.
-
-open(Instance) ->
-    case es_kernel_instance:check(Instance) of
-        ok -> ok;
-        {error, _} -> {error, kernel_closing}
-    end.
-
-resolve(Instance, Target, #state{pids = Pids, options = Options} = State) ->
-    case Pids of
-        #{Target := {Pid, _}} ->
-            {ok, Pid, State};
+lookup(Instance, Identity, #state{index = Index, monitors = Monitors} = State) ->
+    case Index of
+        #{Identity := {Incarnation, Ref}} ->
+            case es_kernel_incarnation:retired(Incarnation) of
+                false ->
+                    {reply, {ok, Incarnation}, State};
+                true ->
+                    demonitor(Ref, [flush]),
+                    discover(Instance, Identity, State#state{
+                        index = maps:remove(Identity, Index), monitors = maps:remove(Ref, Monitors)
+                    })
+            end;
         #{} ->
-            maybe
-                Deadline = es_kernel_deadline:new(State#state.resolution_timeout),
-                {ok, Pid} ?= es_kernel_aggregate_sup:ensure(Instance, Target, Options, Deadline),
-                Monitor = monitor(process, Pid, [{tag, {aggregate_down, Target}}]),
-                {ok, Pid, State#state{pids = Pids#{Target => {Pid, Monitor}}}}
-            end
+            discover(Instance, Identity, State)
     end.
 
-forward(Instance, Target, Pid, Envelope, From, #state{requests = Requests} = State) ->
-    %% Replay can take arbitrarily long. Do not forward on observed closure.
-    case open(Instance) of
-        ok ->
-            Pending = gen_server:send_request(Pid, Envelope, {From, Target}, Requests),
-            {noreply, State#state{requests = Pending}};
-        {error, Reason} ->
-            {reply, {failed, {resolution_failed, Reason}}, State}
+discover(Instance, Identity, #state{options = Options, resolution_timeout = Timeout} = State) ->
+    Expiry = es_kernel_deadline:new(Timeout),
+    case es_kernel_aggregate_sup:ensure(Instance, Identity, Options, Expiry) of
+        {ok, Incarnation} = Result ->
+            Ref = es_kernel_incarnation:monitor(Incarnation),
+            Index = (State#state.index)#{Identity => {Incarnation, Ref}},
+            Monitors = (State#state.monitors)#{Ref => Identity},
+            {reply, Result, State#state{index = Index, monitors = Monitors}};
+        {error, _} = Error ->
+            {reply, Error, State}
     end.
 
 handle_cast(_Msg, State) ->
     {noreply, State}.
 
-handle_info({{aggregate_down, Target}, Ref, process, Pid, _Reason}, #state{pids = Pids} = State) ->
-    case Pids of
-        #{Target := {Pid, Ref}} -> {noreply, State#state{pids = maps:remove(Target, Pids)}};
-        #{} -> {noreply, State}
-    end;
-handle_info(Info, #state{requests = Requests} = State) ->
-    case gen_server:check_response(Info, Requests, true) of
-        {{reply, Result}, {From, _}, Pending} ->
-            gen_server:reply(From, Result),
-            {noreply, State#state{requests = Pending}};
-        {{error, {Reason, Pid}}, {From, Target}, Pending} ->
-            gen_server:reply(From, {unknown, {transmission, Reason}}),
-            {noreply, evict(Target, Pid, State#state{requests = Pending})};
-        _ ->
+handle_info({'DOWN', Ref, process, _, _}, #state{index = Index, monitors = Monitors} = State) ->
+    case maps:take(Ref, Monitors) of
+        {Identity, Rest} ->
+            {noreply, State#state{index = maps:remove(Identity, Index), monitors = Rest}};
+        error ->
             {noreply, State}
-    end.
-
-evict(Target, Pid, #state{pids = Pids} = State) ->
-    case Pids of
-        #{Target := {Pid, Ref}} ->
-            demonitor(Ref, [flush]),
-            State#state{pids = maps:remove(Target, Pids)};
-        #{} ->
-            State
-    end.
+    end;
+handle_info(_, State) ->
+    {noreply, State}.

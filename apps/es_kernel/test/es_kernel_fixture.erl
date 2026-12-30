@@ -35,7 +35,13 @@ restore(Previous) ->
 
 worker(Identity, Options) ->
     {ok, Instance} = es_kernel_instance:current(),
-    es_kernel_aggregate_sup:ensure(Instance, Identity, Options, es_kernel_deadline:new(60000)).
+    maybe
+        Deadline = es_kernel_deadline:new(60000),
+        {ok, _} ?= es_kernel_aggregate_sup:ensure(Instance, Identity, Options, Deadline),
+        Sup = es_kernel_instance:aggregate_sup(Instance),
+        {ok, {Identity, Pid, worker, _}} ?= supervisor:which_child(Sup, Identity),
+        {ok, Pid}
+    end.
 
 store() ->
     {ok, Instance} = es_kernel_instance:current(),

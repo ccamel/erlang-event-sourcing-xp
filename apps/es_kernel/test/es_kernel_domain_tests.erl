@@ -18,7 +18,7 @@ custom_runtime_aggregate_test() ->
 replay_without_snapshot() ->
     Id = <<"replay">>,
     Stream = {?TYPE, Id},
-    with_aggregate(Id, #{}, fun(Pid) ->
+    with_aggregate(Id, #{}, fun() ->
         Metadata = #{command_id => <<0:128>>, timestamp => <<"caller">>, tags => [audit]},
         #{headers := #{id := CommandId}} =
             Command = es_contract_command_envelope:new(
@@ -26,10 +26,12 @@ replay_without_snapshot() ->
                 es_contract_command:new(credit_pair, 1, {1, 1}),
                 #{expected_revision => 0, metadata => Metadata}
             ),
-        ?assertEqual({committed, 2}, es_kernel_aggregate:execute(Pid, Command)),
-        ?assertEqual(already_committed, es_kernel_aggregate:execute(Pid, Command)),
-        ?assertEqual({rejected, insufficient_balance}, execute(Pid, Id, withdraw, 17)),
-        ?assertEqual(accepted_noop, execute(Pid, Id, idle, undefined)),
+        ?assertEqual({committed, 2}, es_kernel:dispatch(Command)),
+        ?assertEqual(already_committed, es_kernel:dispatch(Command)),
+        ?assertEqual(
+            {rejected, insufficient_balance}, es_kernel:dispatch(envelope(Id, withdraw, 17))
+        ),
+        ?assertEqual(accepted_noop, es_kernel:dispatch(envelope(Id, idle, undefined))),
         [First, Second] = events(Stream),
         ?assertEqual([1, 2], [Seq || #{headers := #{sequence := Seq}} <- [First, Second]]),
         lists:foreach(
@@ -51,9 +53,11 @@ replay_without_snapshot() ->
         ),
         ?assertEqual(not_found, es_kernel_store:load_snapshot(?STORE, Stream, 2))
     end),
-    with_aggregate(Id, #{}, fun(Pid) ->
-        ?assertEqual({committed, 3}, execute(Pid, Id, withdraw, 16)),
-        ?assertEqual({rejected, insufficient_balance}, execute(Pid, Id, withdraw, 1)),
+    with_aggregate(Id, #{}, fun() ->
+        ?assertEqual({committed, 3}, es_kernel:dispatch(envelope(Id, withdraw, 16))),
+        ?assertEqual(
+            {rejected, insufficient_balance}, es_kernel:dispatch(envelope(Id, withdraw, 1))
+        ),
         ?assertMatch(
             [
                 #{headers := #{sequence := 1}, data := #{payload := {credit, 3}}},
@@ -68,16 +72,18 @@ replay_without_snapshot() ->
 replay_without_version_callback() ->
     Id = <<"unversioned">>,
     Stream = {?TYPE, Id},
-    with_aggregate(Id, #{snapshot_interval => 2}, fun(Pid) ->
-        ?assertEqual({committed, 1}, execute(Pid, Id, credit, 2)),
-        ?assertEqual({committed, 2}, execute(Pid, Id, credit, 3)),
-        ?assertEqual({committed, 3}, execute(Pid, Id, credit, 1)),
+    with_aggregate(Id, #{snapshot_interval => 2}, fun() ->
+        ?assertEqual({committed, 1}, es_kernel:dispatch(envelope(Id, credit, 2))),
+        ?assertEqual({committed, 2}, es_kernel:dispatch(envelope(Id, credit, 3))),
+        ?assertEqual({committed, 3}, es_kernel:dispatch(envelope(Id, credit, 1))),
         ?assertEqual(not_found, es_kernel_store:load_snapshot(?STORE, Stream, 3)),
         ok = es_kernel_store:store_snapshot(?STORE, es_contract_snapshot:new(Stream, 3, 1, 0, 0))
     end),
-    with_aggregate(Id, #{}, fun(Pid) ->
-        ?assertEqual({committed, 4}, execute(Pid, Id, withdraw, 28)),
-        ?assertEqual({rejected, insufficient_balance}, execute(Pid, Id, withdraw, 1)),
+    with_aggregate(Id, #{}, fun() ->
+        ?assertEqual({committed, 4}, es_kernel:dispatch(envelope(Id, withdraw, 28))),
+        ?assertEqual(
+            {rejected, insufficient_balance}, es_kernel:dispatch(envelope(Id, withdraw, 1))
+        ),
         ?assertMatch(
             [#{headers := #{sequence := 4}, data := #{payload := {debit, 28}}}],
             lists:nthtail(3, events(Stream))
@@ -88,12 +94,12 @@ retry_without_events() ->
     Id = <<"no-event-retry">>,
     Check = envelope(Id, check_balance, 10),
     Debit = envelope(Id, withdraw, 12),
-    with_aggregate(Id, #{}, fun(Pid) ->
-        ?assertEqual(accepted_noop, es_kernel_aggregate:execute(Pid, Check)),
-        ?assertEqual({rejected, insufficient_balance}, es_kernel_aggregate:execute(Pid, Debit)),
-        {committed, 1} = execute(Pid, Id, credit, 2),
-        ?assertEqual({rejected, balance_mismatch}, es_kernel_aggregate:execute(Pid, Check)),
-        ?assertEqual({committed, 2}, es_kernel_aggregate:execute(Pid, Debit))
+    with_aggregate(Id, #{}, fun() ->
+        ?assertEqual(accepted_noop, es_kernel:dispatch(Check)),
+        ?assertEqual({rejected, insufficient_balance}, es_kernel:dispatch(Debit)),
+        {committed, 1} = es_kernel:dispatch(envelope(Id, credit, 2)),
+        ?assertEqual({rejected, balance_mismatch}, es_kernel:dispatch(Check)),
+        ?assertEqual({committed, 2}, es_kernel:dispatch(Debit))
     end),
     ?assertMatch(
         [#{data := #{payload := {credit, 6}}}, #{data := #{payload := {debit, 12}}}],
@@ -142,22 +148,19 @@ history_test() ->
         {ok, Total, 2} = es_projection:run_once(?STORE, ?MODULE, #{}),
         ?assertEqual(23, Total),
         {ok, Pid} = es_kernel_fixture:worker(Stream, #{}),
-        Send = fun(Op, Data) ->
-            es_kernel_aggregate:execute(
-                Pid,
-                es_contract_command_envelope:new(Stream, es_contract_command:new(Op, 1, Data))
-            )
+        Envelope = fun(Op, Data) ->
+            es_contract_command_envelope:new(Stream, es_contract_command:new(Op, 1, Data))
         end,
         try
-            ?assertEqual(accepted_noop, Send(check, Total)),
+            ?assertEqual(accepted_noop, es_kernel:dispatch(Envelope(check, Total))),
             Current = es_contract_event:new(credited, 3, #{amount => 1}),
             lists:foreach(
                 fun({Bad, Reason}) ->
                     ?assertEqual(
                         {failed, {event_validation_failed, 2, Reason}},
-                        Send(emit, [Current, Bad, Current])
+                        es_kernel:dispatch(Envelope(emit, [Current, Bad, Current]))
                     ),
-                    ?assertEqual(accepted_noop, Send(check, Total)),
+                    ?assertEqual(accepted_noop, es_kernel:dispatch(Envelope(check, Total))),
                     ?assertEqual(History, events(Stream))
                 end,
                 [
@@ -168,7 +171,10 @@ history_test() ->
                 ]
             ),
             Monitor = monitor(process, Pid),
-            ?assertMatch({unknown, {transmission, {badarith, _}}}, Send(crash, undefined)),
+            ?assertMatch(
+                {unknown, {transmission, {worker_down, {badarith, _}}}},
+                es_kernel:dispatch(Envelope(crash, undefined))
+            ),
             ?assertMatch({badarith, _}, down(Monitor)),
             ?assertEqual(History, events(Stream))
         after
@@ -210,7 +216,7 @@ failure_lifecycle_test() ->
         Ref = monitor(process, Pid),
         ?assertEqual(
             {failed, {execution_failed, {execution_failed, trap}}},
-            execute(Pid, Id, fail, undefined)
+            es_kernel:dispatch(envelope(Id, fail, undefined))
         ),
         ?assertEqual(normal, down(Ref)),
         ?assertEqual([], events({?TYPE, Id})),
@@ -218,7 +224,7 @@ failure_lifecycle_test() ->
         Cmd = es_contract_command_envelope:new(Stream, es_contract_command:new(credit, 1, 2)),
         {ok, Writer} = es_kernel_fixture:worker(Stream, #{}),
         Monitor = monitor(process, Writer),
-        ?assertEqual({committed, 1}, es_kernel_aggregate:execute(Writer, Cmd)),
+        ?assertEqual({committed, 1}, es_kernel:dispatch(Cmd)),
         ?assertEqual({evolution_failed, 1, timeout}, down(Monitor)),
         ?assertEqual(
             {error, {rehydration_failed, {evolution_failed, 1, timeout}}},
@@ -236,9 +242,6 @@ down(Ref) ->
 domain() ->
     #{runtime => es_kernel_test_runtime, initial => 10, step => 3}.
 
-execute(Pid, Id, Type, Payload) ->
-    es_kernel_aggregate:execute(Pid, envelope(Id, Type, Payload)).
-
 envelope(Id, Type, Payload) ->
     es_contract_command_envelope:new({?TYPE, Id}, es_contract_command:new(Type, 1, Payload)).
 
@@ -250,7 +253,7 @@ events(Stream) ->
 with_aggregate(Id, Options, Fun) ->
     {ok, Pid} = es_kernel_fixture:worker({?TYPE, Id}, Options#{inactivity_timeout => 60000}),
     try
-        Fun(Pid)
+        Fun()
     after
         gen_server:stop(Pid)
     end.

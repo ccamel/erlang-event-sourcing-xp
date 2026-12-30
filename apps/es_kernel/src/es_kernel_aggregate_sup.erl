@@ -24,18 +24,51 @@ init([]) ->
     es_kernel_aggregate:options(),
     integer()
 ) ->
-    {ok, pid()} | {error, term()}.
+    {ok, es_kernel_incarnation:t()} | {error, es_kernel_mgr_aggregate:resolution_error()}.
 ensure(Instance, Identity, Options, Deadline) ->
-    case es_kernel_instance:check(Instance) of
-        ok -> locate(Instance, Identity, Options, Deadline);
+    maybe
+        ok ?= available(Instance, Deadline),
+        {ok, Pid} ?= locate(Instance, Identity, Options, Deadline),
+        {ok, Incarnation} ?= discover(Pid, Deadline),
+        ok ?= available(Instance, Deadline),
+        case es_kernel_incarnation:retired(Incarnation) of
+            false ->
+                {ok, Incarnation};
+            true ->
+                case await_exit(Incarnation, Deadline) of
+                    ok -> ensure(Instance, Identity, Options, Deadline);
+                    timeout -> {error, resolution_timeout}
+                end
+        end
+    else
+        gone -> ensure(Instance, Identity, Options, Deadline);
+        {error, _} = Error -> Error
+    end.
+
+available(Instance, Deadline) ->
+    maybe
+        ok ?= es_kernel_instance:check(Instance),
+        false ?= es_kernel_deadline:expired(Deadline),
+        ok
+    else
+        true -> {error, resolution_timeout};
         {error, _} -> {error, kernel_closing}
+    end.
+
+await_exit(Incarnation, Deadline) ->
+    Ref = es_kernel_incarnation:monitor(Incarnation),
+    receive
+        {'DOWN', Ref, process, _, _} -> ok
+    after es_kernel_deadline:remaining(Deadline) ->
+        demonitor(Ref, [flush]),
+        timeout
     end.
 
 locate(Instance, Identity, Options, Deadline) ->
     Sup = es_kernel_instance:aggregate_sup(Instance),
     try supervisor:which_child(Sup, Identity) of
         {ok, {Identity, Pid, worker, _}} ->
-            discover(Pid, Deadline);
+            {ok, Pid};
         {error, not_found} ->
             start_child(Sup, es_kernel_instance:id(Instance), Identity, Options, Deadline)
     catch
@@ -56,9 +89,9 @@ start_child(Sup, InstanceId, Identity, Options, Deadline) ->
     },
     try supervisor:start_child(Sup, Spec) of
         {ok, Pid} -> await_activation(Pid, Notify, Deadline);
-        {error, {already_started, Pid}} -> discover(Pid, Deadline);
-        {error, {Reason, _Child}} -> {error, Reason};
-        {error, Reason} -> {error, Reason}
+        {error, {already_started, Pid}} -> {ok, Pid};
+        {error, {Reason, _Child}} -> activation_error(Reason);
+        {error, Reason} -> activation_error(Reason)
     catch
         exit:{Reason, {gen_server, call, _}} -> {error, {activation_failed, Reason}}
     after
@@ -68,6 +101,12 @@ start_child(Sup, InstanceId, Identity, Options, Deadline) ->
         after 0 -> ok
         end
     end.
+
+activation_error(kernel_closing) -> {error, kernel_closing};
+activation_error(kernel_instance_changed) -> {error, kernel_instance_changed};
+activation_error({activation_failed, _} = Reason) -> {error, Reason};
+activation_error({rehydration_failed, _} = Reason) -> {error, Reason};
+activation_error(Reason) -> {error, {activation_failed, Reason}}.
 
 await_activation(Pid, Notify, Deadline) ->
     Monitor = monitor(process, Pid),
@@ -79,17 +118,21 @@ await_activation(Pid, Notify, Deadline) ->
                 {error, _} = Error -> Error
             end;
         {'DOWN', Monitor, process, Pid, Reason} ->
-            {error, {activation_failed, Reason}}
+            activation_error(Reason)
     after es_kernel_deadline:remaining(Deadline) ->
         demonitor(Monitor, [flush]),
         {error, resolution_timeout}
     end.
 
 discover(Pid, Deadline) ->
-    Request = gen_server:send_request(Pid, ready),
+    Request = gen_server:send_request(Pid, discover),
     case gen_server:receive_response(Request, {abs, Deadline}) of
-        {reply, ok} -> {ok, Pid};
-        {error, {Reason, _}} -> {error, {discovery_failed, Reason}};
+        {reply, Incarnation} -> {ok, Incarnation};
+        %% An idle exit may win the race with discovery. No command was sent.
+        {error, {Reason, Pid}} when Reason =:= noproc; Reason =:= normal -> gone;
+        {error, {{activation_failed, _} = Reason, Pid}} -> {error, Reason};
+        {error, {{rehydration_failed, _} = Reason, Pid}} -> {error, Reason};
+        {error, {Reason, Pid}} -> {error, {discovery_failed, Reason}};
         timeout -> {error, resolution_timeout}
     end.
 

@@ -78,7 +78,7 @@ wasm_decision() ->
         {?NORMAL_TYPE, Id}, command(open), #{metadata => Metadata, expected_revision => 0}
     ),
     #{headers := #{id := CommandId}} = Envelope,
-    ?assertEqual({committed, 1}, es_kernel_aggregate:execute(Pid, Envelope)),
+    ?assertEqual({committed, 1}, es_kernel:dispatch(Envelope)),
     [Event] = events(?NORMAL_TYPE, Id),
     ?assertEqual(
         es_contract_event:new(<<"opened">>, 1, #{<<"budget">> => 100}), maps:get(data, Event)
@@ -100,12 +100,10 @@ wasm_noop() ->
     Id = aggregate_id(),
     {ok, Pid} = start_aggregate(?NORMAL_TYPE, Id, #{}),
     Check = envelope(?NORMAL_TYPE, Id, check_new),
-    ?assertEqual(accepted_noop, es_kernel_aggregate:execute(Pid, Check)),
+    ?assertEqual(accepted_noop, es_kernel:dispatch(Check)),
     ?assertEqual([], events(?NORMAL_TYPE, Id)),
-    ?assertEqual(
-        {committed, 1}, es_kernel_aggregate:execute(Pid, envelope(?NORMAL_TYPE, Id, open))
-    ),
-    ?assertEqual({rejected, <<"already_open">>}, es_kernel_aggregate:execute(Pid, Check)),
+    ?assertEqual({committed, 1}, es_kernel:dispatch(envelope(?NORMAL_TYPE, Id, open))),
+    ?assertEqual({rejected, <<"already_open">>}, es_kernel:dispatch(Check)),
     ok = gen_server:stop(Pid).
 
 promotion() ->
@@ -146,7 +144,7 @@ wasm_refusal() ->
     {ok, Pid} = start_aggregate(?NORMAL_TYPE, Id, #{}),
     ?assertEqual(
         {rejected, <<"rejected">>},
-        es_kernel_aggregate:execute(Pid, envelope(?NORMAL_TYPE, Id, reject))
+        es_kernel:dispatch(envelope(?NORMAL_TYPE, Id, reject))
     ),
     ?assertEqual([], events(?NORMAL_TYPE, Id)),
     ok = gen_server:stop(Pid).
@@ -154,26 +152,20 @@ wasm_refusal() ->
 wasm_replay() ->
     Id = aggregate_id(),
     {ok, Pid1} = start_aggregate(?NORMAL_TYPE, Id, #{}),
-    ?assertEqual(
-        {committed, 1}, es_kernel_aggregate:execute(Pid1, envelope(?NORMAL_TYPE, Id, open))
-    ),
-    ?assertEqual(
-        {committed, 2}, es_kernel_aggregate:execute(Pid1, envelope(?NORMAL_TYPE, Id, claim))
-    ),
+    ?assertEqual({committed, 1}, es_kernel:dispatch(envelope(?NORMAL_TYPE, Id, open))),
+    ?assertEqual({committed, 2}, es_kernel:dispatch(envelope(?NORMAL_TYPE, Id, claim))),
     ok = gen_server:stop(Pid1),
     {ok, Pid2} = start_aggregate(?NORMAL_TYPE, Id, #{}),
     ?assertEqual(
         {rejected, <<"already_claimed">>},
-        es_kernel_aggregate:execute(Pid2, envelope(?NORMAL_TYPE, Id, claim))
+        es_kernel:dispatch(envelope(?NORMAL_TYPE, Id, claim))
     ),
     ok = gen_server:stop(Pid2).
 
 wasm_snapshot_rehydration() ->
     Id = aggregate_id(),
     {ok, Pid1} = start_aggregate(?NORMAL_TYPE, Id, #{snapshot_interval => 1}),
-    ?assertEqual(
-        {committed, 1}, es_kernel_aggregate:execute(Pid1, envelope(?NORMAL_TYPE, Id, open))
-    ),
+    ?assertEqual({committed, 1}, es_kernel:dispatch(envelope(?NORMAL_TYPE, Id, open))),
     %% Synchronous stop waits for the post-commit snapshot before we read it.
     ok = gen_server:stop(Pid1),
     ?assertMatch(
@@ -184,9 +176,7 @@ wasm_snapshot_rehydration() ->
         es_kernel_store:load_snapshot(es_kernel_fixture:store(), {?NORMAL_TYPE, Id}, 1)
     ),
     {ok, Pid2} = start_aggregate(?NORMAL_TYPE, Id, #{}),
-    ?assertEqual(
-        {committed, 2}, es_kernel_aggregate:execute(Pid2, envelope(?NORMAL_TYPE, Id, claim))
-    ),
+    ?assertEqual({committed, 2}, es_kernel:dispatch(envelope(?NORMAL_TYPE, Id, claim))),
     ok = gen_server:stop(Pid2).
 
 wasm_execution_failure() ->
@@ -216,7 +206,7 @@ wasm_timeout_api() ->
     Started = erlang:monotonic_time(millisecond),
     ?assertEqual(
         {failed, {execution_failed, timeout}},
-        es_kernel:dispatch(envelope(?TIMEOUT_TYPE, Id, slow))
+        es_kernel:dispatch(envelope(?TIMEOUT_TYPE, Id, slow), #{timeout => infinity})
     ),
     ?assert(erlang:monotonic_time(millisecond) - Started >= 6000).
 

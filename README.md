@@ -32,7 +32,7 @@ This project is an ongoing exploration of that convergence. A playground for arc
 
 - **Kernel OTP app** — packaged as an OTP application with a supervision tree (`es_kernel_sup`) that boots a dynamic aggregate supervisor and a singleton aggregate manager. Configure stores via application env, start with `application:ensure_all_started/1`, and dispatch commands through `es_kernel:dispatch/1`.
 - **Aggregate** — a reusable [gen_server](https://www.erlang.org/doc/apps/stdlib/gen_server.html) harness that keeps domain logic pure while delegating event sourcing boilerplate.
-- **Aggregate Manager** — a singleton router that spins up aggregates on demand via the dynamic supervisor, rehydrates them from persisted events, monitors them, and passivates idle instances.
+- **Aggregate Manager** — resolves identities to live activations. Callers send commands directly to workers and receive their replies without a relay.
 - **Event Store** — a behaviour-driven abstraction with ETS, file, Mnesia, and PostgreSQL backends; per-stream replay for aggregates; and global-position replay for read-side projections.
 - **Domain runtimes** — native Erlang domains or external runtime modules implementing `es_contract_domain`; the optional `es_runtime_wasm` application executes sandboxed QuickJS/WebAssembly domains.
 - **Snapshots** — optional, versioned checkpoints of committed state. Recovery replays only the events after a compatible checkpoint.
@@ -238,7 +238,24 @@ revision fail before routing with `{failed, {invalid_command_envelope, Reason}}`
 
 #### Command outcomes
 
-`es_kernel:dispatch/1` returns an `es_contract_command_outcome:t()` directly:
+`es_kernel:dispatch(Envelope)` and `es_kernel:dispatch(Envelope, Options)`
+return an `es_contract_command_outcome:t()` directly. The only option is
+`timeout`, in milliseconds:
+
+```erlang
+es_kernel:dispatch(Envelope, #{timeout => 1500}).
+```
+
+An empty options map uses the kernel's `dispatch_timeout` (default 5,000 ms,
+configurable from 1 to 4,294,967,295). An explicit timeout can also be `0`
+or `infinity`. Zero still checks the options, envelope and kernel availability
+before returning `{failed, interaction_timeout}`. Infinity removes only the
+caller's limit. Unknown keys and invalid values fail with `invalid_dispatch_options`.
+
+One deadline covers validation, resolution, any renewal after passivation,
+and waiting for the reply. Expiry before sending means `interaction_timeout`.
+After sending, `{unknown, {transmission, timeout}}` means the caller stopped
+waiting, **not** that the worker stopped executing.
 
 | Outcome | Meaning |
 | --- | --- |
@@ -514,17 +531,18 @@ sequenceDiagram
     participant DomainModule as Domain runtime
 
     User ->> Kernel: es_kernel:dispatch(Envelope)
-    Kernel ->> AggMgr: route validated envelope
+    Kernel ->> AggMgr: resolve instance ID and aggregate identity
 
     alt aggregate not running
         AggMgr ->> AggSup: locate or start by identity
         AggSup -->> AggMgr: {ok, Pid}
         Agg ->> Agg: check parent and admit
         Agg ->> Store: capture head and replay
-        Agg -->> AggMgr: ready
+        Agg -->> AggMgr: incarnation
     end
 
-    AggMgr -) Agg: forward envelope without waiting
+    AggMgr -->> Kernel: incarnation
+    Kernel ->> Agg: execute with incarnation ID and envelope
     Agg ->> Store: command_committed(Stream, CommandId)
     Store -->> Agg: {ok, false}
     Agg ->> Agg: check expected revision
@@ -533,9 +551,8 @@ sequenceDiagram
     Agg ->> Store: append(Stream, Revision, Envelopes)
     Store -->> Agg: {ok, NewRevision}
 
-    Agg -->> AggMgr: {committed, NewRevision}
-    par relay outcome
-        AggMgr -->> Kernel: {committed, NewRevision}
+    Agg -->> Kernel: {committed, NewRevision}
+    par return to caller
         Kernel -->> User: {committed, NewRevision}
     and materialize before next command
         loop For each Event
@@ -675,11 +692,14 @@ startup (default 5,000 ms; `infinity` disables passivation):
 application:set_env(es_kernel, inactivity_timeout, 10000).
 ```
 
-When no messages are received within the timeout window:
+An idle worker publishes retirement only after replying to every started
+command and finishing materialization. It then stops without taking another
+command. Callers can still observe that retirement after the worker has gone.
 
-- The `gen_server` receive timeout expires and the worker exits normally.
-- Its state is discarded.
-- Future commands will cause the manager to rehydrate it from persisted events.
+If retirement wins before execution, the caller resolves the same identity
+again within the original instance and deadline. It sends the unchanged
+envelope only when non-execution is proven. A reply sent before retirement
+wins over a later exit. A crash or lost reply alone never authorizes a retry.
 
 #### Snapshots
 
@@ -720,30 +740,21 @@ A failed save is logged and never affects the committed events.
 
 The _aggregate manager_ is a [gen_server](https://www.erlang.org/doc/apps/stdlib/gen_server.html) started by `es_kernel_resolution_sup` and registered as `es_kernel_mgr_aggregate`. Its cache is not an ownership registry. After a restart it rediscovers existing workers through the same aggregate supervisor.
 
-The manager is responsible for:
+It receives only the bound kernel instance ID, aggregate identity and
+interaction deadline. On a cache miss it locates or starts a worker through
+`es_kernel_aggregate_sup`, then obtains the worker's own incarnation. This
+opaque reference identifies one activation, not just a PID. The manager
+monitors it and evicts retired or terminated activations.
 
-- Routing commands to the appropriate aggregate process across all aggregate types.
-- Starting aggregate instances on demand through `es_kernel_aggregate_sup`.
-- Monitoring aggregate processes (for passivation or crashes) and cleaning up registry entries when they terminate.
+The caller addresses the worker directly. A manager restart cannot interrupt
+an established transmission. Each aggregate processes commands serially;
+concurrent callers have no submission-order guarantee. Different aggregates
+can execute concurrently, although cold discovery and replay still block
+other resolutions.
 
-#### How it works
-
-The aggregate manager maintains a mapping of `{AggregateType, AggregateId}` to aggregate process PIDs. When a command is received (typically via `es_kernel:dispatch/1`):
-
-1. The manager checks the bound instance and reads `{AggregateType, AggregateId}` from `headers.aggregate`.
-2. It checks its PID cache, then asks the pinned aggregate supervisor for the child by identity on a miss.
-3. Only a missing child needs activation. The worker resolves its domain and schema, checks admission and replays before accepting requests.
-4. The manager monitors and caches the ready PID.
-5. The manager sends the command to the aggregate without waiting, then relays the result to the original caller. Calls to `es_kernel:dispatch/1` remain synchronous.
-6. When an aggregate terminates (passivation or crash), the manager evicts its PID so a new command can recreate it if needed.
-
-Different active aggregates can execute commands concurrently. Each aggregate
-processes its own commands serially, in the order the manager sends them.
-Starting a cold aggregate (including replay) still blocks the manager.
-If an aggregate dies before replying, its pending calls return
-`{unknown, {transmission, Reason}}`; the manager does not retry them.
-A failed activation instead returns `{failed, {resolution_failed, Reason}}`
-because the command was never sent to the worker.
+Failure to resolve returns `{failed, {resolution_failed, Reason}}` unless the
+caller's own deadline expired. Unexpected worker death after sending without
+a reply returns `{unknown, {transmission, {worker_down, Reason}}}`.
 
 ```mermaid
 flowchart LR
@@ -764,8 +775,9 @@ flowchart LR
     ResolutionSup -.->|supervises| AggMgr
     AggSup -.->|starts| AggOrder
     AggSup -.->|starts| AggUser
-    AggMgr -->|cmd| AggOrder
-    AggMgr -->|cmd| AggUser
+    Caller[es_kernel:dispatch] -->|resolve| AggMgr
+    Caller -->|execute| AggOrder
+    Caller -->|execute| AggUser
     AggMgr -.->|monitor| AggOrder
     AggMgr -.->|monitor| AggUser
 
