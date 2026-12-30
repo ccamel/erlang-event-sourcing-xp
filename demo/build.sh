@@ -6,7 +6,7 @@ output="$PWD/_build/browser-demo"
 tag=v0.2.0-261128-df6d726
 relay_tag=v0.1.0-261125-0023837
 satellite=xwayland-satellite-0.8.3-1.fc43.aarch64.rpm
-satellite_url=https://kojipkgs.fedoraproject.org/packages/xwayland-satellite/0.8.3/1.fc43/data/signed/31645531/aarch64
+satellite_url=https://ftp2.gwdg.de/pub/linux/fedora/linux/updates/43/Everything/aarch64/Packages/x
 base=${DEMO_BASE_PATH:-/}
 
 mkdir -p _build
@@ -31,8 +31,8 @@ fetch "$satellite_url/$satellite" "$work/$satellite" \
 
 tar -xzf "$work/desktop.tar.gz" -C "$work/upstream" --strip-components=1
 tar -xzf "$work/relay.tar.gz" -C "$work/relay" wlandr
-bsdtar -xOf "$work/$satellite" ./usr/bin/xwayland-satellite > "$work/relay/xwayland-satellite"
-patch -d "$work/upstream" -p1 --fuzz=0 < demo/unkernel-pages.patch
+bsdtar -xOf "$work/$satellite" ./usr/bin/xwayland-satellite >"$work/relay/xwayland-satellite"
+patch -d "$work/upstream" -p1 --fuzz=0 <demo/unkernel-pages.patch
 
 docker build --platform linux/arm64 --file demo/Dockerfile \
     --build-context "relay=$work/relay" --output "type=local,dest=$work/guest" .
