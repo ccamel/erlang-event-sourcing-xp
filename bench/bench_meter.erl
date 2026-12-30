@@ -3,11 +3,11 @@
 -export([run/2, time/2, more/2]).
 
 %% Every participant completes at least one iteration. Background consumers
-%% finish their current bounded read after the last writer returns.
+%% stop on their own budget too: an unbounded reader can starve the publisher.
 more(_, 0) -> true;
 more({count, N}, Done) -> Done < N;
 more({until, Deadline}, _) -> erlang:monotonic_time(nanosecond) < Deadline;
-more({publishing, Active}, _) -> atomics:get(Active, 1) > 0.
+more({publishing, Active, Budget}, K) -> more(Budget, K) andalso atomics:get(Active, 1) > 0.
 
 run(Jobs, Budget) ->
     Owner = self(),
@@ -60,7 +60,7 @@ worker(Owner, Role, Fun, Active) ->
         {go, Budget} ->
             Limit =
                 case Role of
-                    background -> {publishing, Active};
+                    background -> {publishing, Active, Budget};
                     _ -> Budget
                 end,
             Begin = erlang:monotonic_time(nanosecond),
