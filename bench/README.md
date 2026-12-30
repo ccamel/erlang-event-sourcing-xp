@@ -214,3 +214,33 @@ interpreting any change. For example, run this on both JSON files:
 jq '.cases[] | select(.config.scenario == "concurrent_append") |
     {config, status, scaling, append: .summary.append}' "$REPORT"
 ```
+
+## Generating an analysis
+
+`bench-report` drafts `bench/BASELINE.md` from existing reports; it does not
+run benchmarks. Install and authenticate the GitHub Copilot CLI separately.
+Pass one `.json` or `.json.gz` report, or a directory containing those files:
+
+```sh
+just bench-report bench/baseline/
+just bench-report _build/bench/results/123456789.json
+```
+
+A directory selects **all** its supported reports, in filename order, not the
+most recent one. Select only the intended campaign. The command validates the
+reports and prints the selection and size of the extracted data before asking
+`Proceed? [y/N]`. Only `y` or `Y` starts Copilot; refusal, EOF or any other
+answer cancels without contacting it. The call may incur token charges and
+sends the selected results to the configured Copilot provider. Inspect the
+reports before consenting; do not include sensitive data. The agent receives
+the benchmark protocol and a compact extraction, not the histogram bins; tool
+use is disabled.
+
+The output identifies each source file, its SHA-256, measured commit and
+measurement timestamp. Case statuses and missing coverage are generated from
+the selected reports before the AI interpretation. The analysis is not a substitute
+for the raw measurements. Review its numbers, comparisons, coverage and causal
+claims before committing. A successful response replaces `bench/BASELINE.md`;
+failed or invalid responses leave it unchanged. Selected source files are never
+moved or rewritten. Reports under `_build/` are temporary: archive them under
+version control before generation if the baseline must remain reproducible.

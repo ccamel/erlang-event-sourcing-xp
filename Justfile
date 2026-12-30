@@ -18,6 +18,10 @@ bench-store-all profile="standard":
 bench-list:
     @just _bench list
 
+# Draft a benchmark report from explicitly selected JSON results using Copilot.
+bench-report source:
+    @escript bench/report.escript {{quote(source)}}
+
 _bench action scenario="" profile="":
     @rebar3 as bench compile
     @erl -noshell -pa _build/bench/lib/*/ebin _build/bench/extras/bench -s bench_cli main -extra {{quote(action)}} {{if scenario == "" { "" } else { quote(scenario) + " " + quote(profile) }}}
