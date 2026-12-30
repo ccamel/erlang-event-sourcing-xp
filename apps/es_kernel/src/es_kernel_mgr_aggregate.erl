@@ -75,17 +75,27 @@ Dispatches a command to the appropriate aggregate instance.
 - ServerRef is the pid or registered name of the manager process.
 - Envelope carries the target identity and versioned command.
 
-Returns `ok` on success, or `{error, Reason}` if routing or execution fails.
-If the target aggregate dies during the call, returns `{error, {aggregate_down, Reason}}`
-and evicts the stale PID so a subsequent dispatch will start a fresh aggregate.
-
-The call waits for the aggregate reply; runtimes must bound external execution.
+Relays the worker's outcome unchanged. Losing a reply after transmission
+does not establish whether the worker published the command.
 """.
--spec dispatch(gen_server:server_ref(), es_contract_command_envelope:t()) -> ok | {error, term()}.
+-spec dispatch(gen_server:server_ref(), es_contract_command_envelope:t()) ->
+    es_contract_command_outcome:t().
 dispatch(ServerRef, Envelope) ->
     case es_contract_command_envelope:validate(Envelope) of
-        ok -> gen_server:call(ServerRef, Envelope, infinity);
-        {error, Reason} -> {error, {invalid_command_envelope, Reason}}
+        ok -> request(ServerRef, Envelope);
+        {error, Reason} -> {failed, {invalid_command_envelope, Reason}}
+    end.
+
+request(Name, Envelope) when is_atom(Name) ->
+    case whereis(Name) of
+        undefined -> {failed, kernel_unavailable};
+        Pid -> request(Pid, Envelope)
+    end;
+request(ServerRef, Envelope) ->
+    Request = gen_server:send_request(ServerRef, Envelope),
+    case gen_server:receive_response(Request, infinity) of
+        {reply, Outcome} -> Outcome;
+        {error, {Reason, _}} -> {unknown, {transmission, Reason}}
     end.
 
 -doc """
@@ -109,17 +119,15 @@ init({StoreContext, Opts}) ->
     }}.
 
 -spec handle_call(es_contract_command_envelope:t(), gen_server:from(), state()) ->
-    {noreply, state()} | {reply, {error, term()}, state()}.
+    {noreply, state()} | {reply, {failed, {resolution_failed, term()}}, state()}.
 handle_call(#{headers := #{aggregate := Target}} = Envelope, From, State) ->
     case ensure_aggregate(Target, State) of
         {ok, Pid, #state{requests = Requests} = NewState} ->
-            Pending = gen_server:send_request(Pid, Envelope, {From, Target, Envelope}, Requests),
+            Pending = gen_server:send_request(Pid, Envelope, {From, Target}, Requests),
             {noreply, NewState#state{requests = Pending}};
         {error, Reason} ->
-            {reply, {error, Reason}, State}
-    end;
-handle_call(_InvalidCommand, _From, State) ->
-    {reply, {error, invalid_command}, State}.
+            {reply, {failed, {resolution_failed, Reason}}, State}
+    end.
 
 -spec handle_cast(term(), state()) -> {noreply, state()}.
 handle_cast(_Msg, State) ->
@@ -136,14 +144,12 @@ handle_info({{aggregate_down, Target}, _Ref, process, Pid, _Reason}, State) ->
     {noreply, evict(Target, Pid, State)};
 handle_info(Info, #state{requests = Requests} = State) ->
     case gen_server:check_response(Info, Requests, true) of
-        {{reply, Result}, {From, _, _}, Pending} ->
+        {{reply, Result}, {From, _}, Pending} ->
             gen_server:reply(From, Result),
             {noreply, State#state{requests = Pending}};
-        {{error, {Reason, Pid}}, {From, Target, Command}, Pending} ->
+        {{error, {Reason, Pid}}, {From, Target}, Pending} ->
             NewState = evict(Target, Pid, State#state{requests = Pending}),
-            %% Preserve the exit reason shape from gen_server:call/3.
-            CallExit = {Reason, {gen_server, call, [Pid, Command, infinity]}},
-            gen_server:reply(From, {error, {aggregate_down, CallExit}}),
+            gen_server:reply(From, {unknown, {transmission, Reason}}),
             {noreply, NewState};
         _ ->
             {noreply, State}

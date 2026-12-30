@@ -7,6 +7,7 @@
         es_contract_aggregate,
         es_contract_command,
         es_contract_command_envelope,
+        es_contract_command_outcome,
         es_contract_domain,
         es_contract_envelope,
         es_contract_event,

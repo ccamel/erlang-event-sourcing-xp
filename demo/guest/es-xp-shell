@@ -9,13 +9,15 @@ export GDK_BACKEND=x11 DISPLAY=:1
 cat <<'EOF'
 This is Erlang/OTP inside unkernel's Linux guest. Try:
 
-  D = fun(T, A) ->
+  New = fun(T, A) ->
       C = es_contract_command:new(T, 1, #{amount => A}),
-      es_kernel:dispatch(es_contract_command_envelope:new({bank_account, <<"demo">>}, C))
+      es_contract_command_envelope:new({bank_account, <<"demo">>}, C)
   end.
-  D(deposit, 100).
-  D(withdraw, 10).
-  D(withdraw, 1000).
+  Deposit = New(deposit, 100).
+  es_kernel:dispatch(Deposit).             % {committed,1}
+  es_kernel:dispatch(Deposit).             % already_committed
+  es_kernel:dispatch(New(withdraw, 10)).   % {committed,2}
+  es_kernel:dispatch(New(withdraw, 1000)). % {rejected,insufficient_funds}
   es_xp_balance_view:balance(<<"demo">>).
 
 Watch Live Logs, or inspect es_kernel in Observer. The aggregate expires

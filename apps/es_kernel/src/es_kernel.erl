@@ -23,15 +23,14 @@ in the routing path.
 
 The envelope is validated before routing. Only `data` reaches the domain.
 A supplied `headers.expected_revision` must equal the applied revision;
-otherwise the reply is `{error, {precondition_failed, Expected, Actual}}`.
+otherwise the reply is `{failed, {precondition_failed, Expected, Actual}}`.
 
-Function returns `ok` on success, or `{error, Reason}` if routing or execution fails.
-If the target stream already contains events for the command ID, returns `ok`
-before checking the precondition. Reuse the original envelope unchanged for retries.
-Unrelated version conflicts return
-`{error, {wrong_expected_sequence, Expected, Actual}}` after catching up to committed
-events; the aggregate does not retry the command automatically.
+`{committed, Revision}` confirms publication, not completion of event application.
+A retry of the original envelope returns `already_committed` before checking the
+precondition. `accepted_noop` and `{rejected, Reason}` record no command ID.
+`{failed, Reason}` rules out a new publication by this attempt; `{unknown, Cause}`
+does not. Never change the ID when retrying the same intent.
 """.
--spec dispatch(es_contract_command_envelope:t()) -> ok | {error, term()}.
+-spec dispatch(es_contract_command_envelope:t()) -> es_contract_command_outcome:t().
 dispatch(Envelope) ->
     es_kernel_mgr_aggregate:dispatch(es_kernel_mgr_aggregate, Envelope).

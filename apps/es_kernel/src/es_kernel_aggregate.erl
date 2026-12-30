@@ -9,6 +9,7 @@
     handle_info/2,
     init/1,
     handle_call/3,
+    handle_continue/2,
     handle_cast/2,
     code_change/3,
     terminate/2,
@@ -32,7 +33,6 @@
     materialization :: materialization(),
     timeout = ?INACTIVITY_TIMEOUT :: timeout(),
     now_fun :: fun(() -> non_neg_integer()),
-    timer_ref = undefined :: reference() | undefined,
     snapshot_interval = 0 :: non_neg_integer()
 }).
 
@@ -87,31 +87,30 @@ start_link(AggregateType, AggId, StoreContext) ->
 -doc """
 Executes a command on an aggregate process.
 
-Sends a command to a running aggregate and waits for the result. Returns
-`ok` if the command was handled successfully, or `{error, Reason}` if
-it failed.
-An already committed command ID returns `ok` without creating new events.
-On an unrelated version conflict, the aggregate reloads committed events and
-returns the conflict without retrying the command.
-
-The call waits for the aggregate reply; runtimes must bound external execution.
+Waits for the outcome, not for post-commit materialization. A lost reply
+does not rule out publication. Never retry the decision automatically.
 """.
--spec execute(pid(), es_contract_command_envelope:t()) -> ok | {error, term()}.
+-spec execute(pid(), es_contract_command_envelope:t()) -> es_contract_command_outcome:t().
 execute(Pid, Envelope) ->
     case es_contract_command_envelope:validate(Envelope) of
-        ok -> gen_server:call(Pid, Envelope, infinity);
-        {error, Reason} -> {error, {invalid_command_envelope, Reason}}
+        ok ->
+            Request = gen_server:send_request(Pid, Envelope),
+            case gen_server:receive_response(Request, infinity) of
+                {reply, Outcome} -> Outcome;
+                {error, {Reason, _}} -> {unknown, {transmission, Reason}}
+            end;
+        {error, Reason} ->
+            {failed, {invalid_command_envelope, Reason}}
     end.
 -doc """
 Initializes the aggregate process.
 
-Rehydrates the aggregate state from the store and installs the
-passivation timer. Resolves the aggregate type to its domain implementation.
+Resolves the domain, rehydrates the aggregate and arms the inactivity timeout.
 Options control inactivity timeout, time source, and snapshot interval.
 """.
 -spec init(
     {AggregateType, AggregateId, StoreContext, Opts}
-) -> {ok, state()} | {stop, term()} when
+) -> {ok, state(), timeout()} | {stop, term()} when
     AggregateType :: es_contract_aggregate:type(),
     AggregateId :: es_contract_aggregate:id(),
     StoreContext :: es_kernel_store:t(),
@@ -129,17 +128,17 @@ init({Type, Id, Store, Opts}) ->
         case rehydrate(Store, Stream, Domain, Schema) of
             {ok, Materialization} ->
                 Timeout = maps:get(timeout, Opts, ?INACTIVITY_TIMEOUT),
-                {ok, #state{
+                State = #state{
                     stream = Stream,
                     domain = Domain,
                     schema = Schema,
                     store = Store,
                     materialization = Materialization,
                     timeout = Timeout,
-                    timer_ref = install_passivation(Timeout, undefined),
                     now_fun = maps:get(now_fun, Opts, fun() -> erlang:system_time(millisecond) end),
                     snapshot_interval = maps:get(snapshot_interval, Opts, 0)
-                }};
+                },
+                {ok, State, Timeout};
             {error, Failure} ->
                 {stop, {rehydration_failed, Failure}}
         end
@@ -226,7 +225,7 @@ replay_event(
     case Actual of
         Stream when Sequence =:= Revision + 1 ->
             case es_kernel_event_schema:normalize(Schema, Event) of
-                {ok, Current} -> replay_evolve(Domain, Current, State, Sequence);
+                {ok, Current} -> evolve(Domain, Current, State, Sequence);
                 {error, Reason} -> {error, {normalization_failed, Sequence, Reason}}
             end;
         Stream ->
@@ -235,215 +234,144 @@ replay_event(
             {error, {unexpected_stream, Stream, Actual}}
     end.
 
-replay_evolve(Domain, Event, State, Sequence) ->
+evolve(Domain, Event, State, Sequence) ->
     case es_kernel_domain:apply_event(Domain, Event, State) of
         {ok, Next} -> {cont, #materialization{state = Next, revision = Sequence}};
         {error, Failure} -> {error, {evolution_failed, Sequence, Failure}}
     end.
 
-%% Never continue from stale state after a committed append.
-evolve(Domain, Event, State) ->
-    case es_kernel_domain:apply_event(Domain, Event, State) of
-        {ok, NewState} -> NewState;
-        {error, Failure} -> error({runtime_failure, Failure})
-    end.
+-type materialize() :: {materialize, [es_contract_event:t()], es_contract_aggregate:revision()}.
+-type command_result() ::
+    {reply, es_contract_command_outcome:t(), state(), timeout() | {continue, materialize()}}
+    | {stop, normal, es_contract_command_outcome:t(), state()}.
 
--doc """
-Handles synchronous commands sent to the aggregate.
-
-Processes the command, updates state and sequence if needed, and
-returns `ok` or `{error, Reason}` to the caller.
-""".
--spec handle_call(es_contract_command_envelope:t(), gen_server:from(), state()) ->
-    {reply, ok | {error, term()}, state()} | {stop, normal, {error, term()}, state()}.
-handle_call(Envelope, _From, State) ->
-    case dispatch_command(Envelope, State) of
-        {stop, Reason} -> {stop, normal, {error, Reason}, State};
-        {Result, NewState} -> {reply, Result, NewState}
-    end.
-
--doc """
-Handles asynchronous commands sent to the aggregate.
-
-Processes the command and updates state and sequence if needed without
-replying to the caller.
-""".
--spec handle_cast(term(), state()) -> {noreply, state()} | {stop, normal, state()}.
-handle_cast(Envelope, State) ->
-    case es_contract_command_envelope:validate(Envelope) of
-        ok ->
-            case dispatch_command(Envelope, State) of
-                {stop, _} -> {stop, normal, State};
-                {_, NewState} -> {noreply, NewState}
+-spec handle_call(es_contract_command_envelope:t(), gen_server:from(), state()) -> command_result().
+handle_call(#{headers := #{aggregate := Target}}, _, #state{stream = Stream} = State) when
+    Target =/= Stream
+->
+    reply({failed, {aggregate_identity_mismatch, Stream, Target}}, State);
+handle_call(
+    #{headers := #{id := CommandId} = Headers} = Envelope,
+    _From,
+    #state{store = Store, stream = Stream, materialization = Current} = State
+) ->
+    Revision = Current#materialization.revision,
+    case es_kernel_store:command_committed(Store, Stream, CommandId) of
+        {ok, true} ->
+            reply(already_committed, State);
+        {ok, false} ->
+            case Headers of
+                #{expected_revision := Expected} when Expected =/= Revision ->
+                    reply({failed, {precondition_failed, Expected, Revision}}, State);
+                _ ->
+                    decide(Envelope, State)
             end;
-        {error, _} ->
-            {noreply, State}
+        {error, {corrupted_event, _} = Reason} ->
+            {stop, normal, {failed, {command_lookup_failed, Reason}}, State};
+        {error, Reason} ->
+            reply({failed, {command_lookup_failed, Reason}}, State)
     end.
+
+reply(Outcome, State) ->
+    {reply, Outcome, State, State#state.timeout}.
+
+%% OTP sends the commit reply before this continuation, and runs it before
+%% taking another request. Never install a partially applied batch.
+-spec handle_continue(materialize(), state()) ->
+    {noreply, state(), timeout()} | {stop, {evolution_failed, pos_integer(), term()}, state()}.
+handle_continue(
+    {materialize, Events, Revision}, #state{domain = Domain, materialization = M} = State
+) ->
+    case materialize(Domain, Events, M) of
+        {ok, #materialization{revision = Revision} = Next} ->
+            Ready = State#state{materialization = Next},
+            maybe_save_snapshot(Ready),
+            {noreply, Ready, Ready#state.timeout};
+        {error, Failure} ->
+            {stop, Failure, State}
+    end.
+
+materialize(_, [], Current) ->
+    {ok, Current};
+materialize(Domain, [Event | Rest], #materialization{state = State, revision = Revision}) ->
+    maybe
+        {cont, Next} ?= evolve(Domain, Event, State, Revision + 1),
+        materialize(Domain, Rest, Next)
+    end.
+
+-spec handle_cast(term(), state()) -> {noreply, state(), timeout()}.
+handle_cast(_Message, State) ->
+    {noreply, State, State#state.timeout}.
 
 terminate(_Reason, _State) ->
     ok.
 
 handle_info({journal_down, _, process, _, _}, State) ->
     {stop, normal, State};
-handle_info(passivate, #state{stream = Stream, materialization = Current} = State) ->
+handle_info(timeout, #state{stream = Stream, materialization = Current} = State) ->
     logger:info("Passivating aggregate ~p at revision ~p", [
         Stream, Current#materialization.revision
     ]),
     {stop, normal, State};
 handle_info(_Info, State) ->
-    {noreply, State}.
+    {noreply, State, State#state.timeout}.
 
 code_change(_OldVsn, State, _Extra) ->
     {ok, State}.
-
--doc """
-Installs or refreshes the passivation timer for the aggregate.
-
-- Timeout is the inactivity delay before passivation in milliseconds.
-- TimerRef is the current timer reference, if any.
-""".
--spec install_passivation(Timeout, TimerRef0) -> TimerRef1 when
-    Timeout :: non_neg_integer(),
-    TimerRef0 :: reference() | undefined,
-    TimerRef1 :: reference().
-install_passivation(Timeout, TimerRef) ->
-    _ =
-        case TimerRef of
-            undefined ->
-                ok;
-            _ ->
-                erlang:cancel_timer(TimerRef)
-        end,
-    erlang:send_after(Timeout, self(), passivate).
-
--type command_result() ::
-    {ok | {error, term()}, state()}
-    | {stop, {
-        runtime_failure | outcome_unknown | rehydration_failed | command_lookup_failed, term()
-    }}.
-
--spec dispatch_command(es_contract_command_envelope:t(), state()) -> command_result().
-dispatch_command(Envelope, State) ->
-    Timer = install_passivation(State#state.timeout, State#state.timer_ref),
-    case process_command(Envelope, State#state{timer_ref = Timer}) of
-        {{error, Reason}, _} = Rejected ->
-            logger:info("Command failed for aggregate ~p: ~p", [State#state.stream, Reason]),
-            Rejected;
-        Succeeded ->
-            Succeeded
-    end.
-
--spec process_command(es_contract_command_envelope:t(), state()) -> command_result().
-process_command(#{headers := #{aggregate := Target}}, #state{stream = Stream} = State) when
-    Target =/= Stream
-->
-    {{error, {aggregate_identity_mismatch, Stream, Target}}, State};
-process_command(
-    #{headers := #{id := CommandId} = Headers} = Envelope,
-    #state{store = Store, stream = Stream, materialization = Current} = State
-) ->
-    Revision = Current#materialization.revision,
-    case es_kernel_store:command_committed(Store, Stream, CommandId) of
-        {ok, true} ->
-            {ok, State};
-        {ok, false} ->
-            case Headers of
-                #{expected_revision := Expected} when Expected =/= Revision ->
-                    {{error, {precondition_failed, Expected, Revision}}, State};
-                _ ->
-                    decide(Envelope, State)
-            end;
-        {error, {corrupted_event, _} = Reason} ->
-            {stop, {command_lookup_failed, Reason}};
-        {error, Reason} ->
-            {{error, {command_lookup_failed, Reason}}, State}
-    end.
 
 -spec decide(es_contract_command_envelope:t(), state()) -> command_result().
 decide(#{data := Command} = Envelope, #state{domain = Domain, materialization = Current} = State) ->
     DomainState = Current#materialization.state,
     case es_kernel_domain:handle_command(Domain, Command, DomainState) of
         {ok, {accepted, []}} ->
-            {ok, State};
+            reply(accepted_noop, State);
         {ok, {accepted, Events}} when is_list(Events) ->
-            case persist_events(Events, Envelope, State) of
-                {ok, NewSequence} ->
-                    NewDomainState = lists:foldl(
-                        fun(Event, Acc) -> evolve(Domain, Event, Acc) end,
-                        DomainState,
-                        Events
-                    ),
-                    NewState = State#state{
-                        materialization = #materialization{
-                            state = NewDomainState, revision = NewSequence
-                        }
-                    },
-                    maybe_save_snapshot(NewState),
-                    {ok, NewState};
-                {error, {outcome_unknown, _} = Uncertain} ->
-                    {stop, Uncertain};
-                {error, command_already_committed} ->
-                    catch_up(ok, State);
-                {error, {wrong_expected_revision, Expected, Actual}} ->
-                    catch_up({error, {wrong_expected_sequence, Expected, Actual}}, State);
-                {error, _} = Error ->
-                    {Error, State}
+            case validate_emissions(State#state.schema, Events, 1) of
+                ok -> publish(Events, Envelope, State);
+                {error, Reason} -> reply({failed, Reason}, State)
             end;
         {ok, {rejected, Reason}} ->
-            {{error, Reason}, State};
+            reply({rejected, Reason}, State);
         {error, Failure} ->
             %% A runtime may have lost isolation. Never reuse its prior state.
-            {stop, {runtime_failure, Failure}}
+            {stop, normal, {failed, {execution_failed, Failure}}, State}
     end.
 
-%% A competing append invalidates this materialization. Refresh without deciding again.
-catch_up(
-    Result,
-    #state{
-        store = Store,
-        stream = Stream,
-        domain = Domain,
-        schema = Schema,
-        materialization = Current
-    } = State
-) ->
-    maybe
-        {ok, Head} ?= replay_head(Store, Stream),
-        {ok, Next} ?= replay(Store, Stream, Domain, Schema, Current, Head),
-        {Result, State#state{materialization = Next}}
-    else
-        {error, Reason} -> {stop, {rehydration_failed, Reason}}
+validate_emissions(_, [], _) ->
+    ok;
+validate_emissions(Schema, [Event | Rest], Index) ->
+    case es_kernel_event_schema:validate(Schema, Event) of
+        ok -> validate_emissions(Schema, Rest, Index + 1);
+        {error, Reason} -> {error, {event_validation_failed, Index, Reason}}
     end.
 
--spec persist_events([es_contract_event:t()], es_contract_command_envelope:t(), state()) ->
-    {ok, es_contract_aggregate:revision()} | {error, term()}.
-persist_events(
+publish(
     Events,
     #{headers := #{aggregate := StreamId}} = Envelope,
-    #state{schema = Schema, store = Store, materialization = Current, now_fun = NowFun}
+    #state{store = Store, materialization = Current, now_fun = NowFun} = State
 ) ->
     Revision = Current#materialization.revision,
-    case validate_emissions(Schema, Events) of
-        ok ->
-            RecordedAt = NowFun(),
-            {Batch, _} = lists:mapfoldl(
-                fun(Event, Seq) ->
-                    {es_contract_event_envelope:new(Envelope, Seq, RecordedAt, Event), Seq + 1}
-                end,
-                Revision + 1,
-                Events
-            ),
-            es_kernel_store:append(Store, StreamId, Revision, Batch);
+    RecordedAt = NowFun(),
+    {Batch, _} = lists:mapfoldl(
+        fun(Event, Seq) ->
+            {es_contract_event_envelope:new(Envelope, Seq, RecordedAt, Event), Seq + 1}
+        end,
+        Revision + 1,
+        Events
+    ),
+    case es_kernel_store:append(Store, StreamId, Revision, Batch) of
+        {ok, NewRevision} ->
+            {reply, {committed, NewRevision}, State,
+                {continue, {materialize, Events, NewRevision}}};
+        {error, command_already_committed} ->
+            %% The negative lookup and the publication disagree. Discard this view.
+            {stop, normal, already_committed, State};
+        {error, {outcome_unknown, Reason}} ->
+            {stop, normal, {unknown, {append, Reason}}, State};
+        {error, {storage_failure, _} = Reason} ->
+            reply({failed, Reason}, State);
         {error, Reason} ->
-            {error, {invalid_emission, Reason}}
-    end.
-
-validate_emissions(_, []) ->
-    ok;
-validate_emissions(Schema, [Event | Rest]) ->
-    maybe
-        ok ?= es_kernel_event_schema:validate(Schema, Event),
-        validate_emissions(Schema, Rest)
+            {stop, normal, {failed, Reason}, State}
     end.
 
 -doc """

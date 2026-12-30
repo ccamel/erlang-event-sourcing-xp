@@ -74,22 +74,31 @@ io:format(" -> ~p~n", [Started]),
 
 AccountId = <<"123">>,
 
-Dispatch = fun(Type, Amount) ->
+NewCommand = fun(Type, Amount) ->
     Command = es_contract_command:new(Type, 1, #{amount => Amount}),
-    Envelope = es_contract_command_envelope:new({bank_account, AccountId}, Command),
-    es_kernel:dispatch(Envelope)
+    es_contract_command_envelope:new({bank_account, AccountId}, Command)
+end,
+Dispatch = fun(Envelope) ->
+    Outcome = es_kernel:dispatch(Envelope),
+    io:format(" -> ~p~n", [Outcome]),
+    Outcome
 end,
 
 io:format("[2] deposit $100~n", []),
-io:format(" -> ~p~n", [Dispatch(deposit, 100)]),
+Deposit = NewCommand(deposit, 100),
+{committed, 1} = Dispatch(Deposit),
 
 io:format("[3] withdraw $10~n", []),
-io:format(" -> ~p~n", [Dispatch(withdraw, 10)]),
+{committed, 2} = Dispatch(NewCommand(withdraw, 10)),
 
-io:format("[4] withdraw $1000 (should fail)~n", []),
-io:format(" -> ~p~n", [Dispatch(withdraw, 1000)]),
+io:format("[4] retry the original deposit without crediting it again~n", []),
+already_committed = Dispatch(Deposit),
 
-timer:sleep(500),
+io:format("[5] withdraw $1000 (business rejection)~n", []),
+{rejected, insufficient_funds} = Dispatch(NewCommand(withdraw, 1000)),
+
+%% An accepted_noop publishes no events. A failed attempt did not publish;
+%% an unknown one might have. Reuse the same envelope for any retry.
 
 ok.
 ```
@@ -178,10 +187,10 @@ on success. An empty batch checks the revision but records no ID. A mismatch
 returns `{error, {wrong_expected_revision, Expected, Actual}}`.
 
 Aggregates append against their applied revision, independently of caller
-preconditions. On a conflict the aggregate catches up without retrying the
-decision. The command API reports `wrong_expected_sequence` for an unrelated
-conflict; the example HTTP API maps it to `409` with `expected` and `actual`
-fields. An uncertain append stops the worker without applying speculative events.
+preconditions. If the store contradicts that revision, the worker returns
+`{failed, {wrong_expected_revision, Expected, Actual}}` and stops. A duplicate
+detected at append after a negative lookup also stops the worker, but returns
+`already_committed`. Neither case triggers catch-up or a second decision.
 
 #### Command envelopes
 
@@ -201,7 +210,7 @@ es_kernel:dispatch(Envelope).
 - `headers` contains `aggregate`, a supplied or randomly generated 128-bit binary
   `id`, and an optional `expected_revision`. Omit the revision to impose no
   precondition. `0` requires an empty stream; a positive integer requires that
-  exact revision. A mismatch returns `{error, {precondition_failed, Expected, Actual}}`.
+  exact revision. A mismatch returns `{failed, {precondition_failed, Expected, Actual}}`.
 - `metadata` defaults to `#{}`. Keys must be atoms or binaries. Each event
   receives this map unchanged, including any tags. Command provenance and the
   kernel clock are separate: `headers.command_id` and `headers.recorded_at`.
@@ -210,17 +219,32 @@ es_kernel:dispatch(Envelope).
 
 Direct maps have the same requirements. Unknown envelope, header or message
 fields, including the old command `sequence`, and an explicit `undefined`
-revision fail before routing with `{error, {invalid_command_envelope, Reason}}`.
+revision fail before routing with `{failed, {invalid_command_envelope, Reason}}`.
 
-Retry by resubmitting the original envelope unchanged. The kernel checks
-`{StreamId, CommandId}` before the revision precondition, without comparing
-payloads. A committed ID returns `ok` without another decision or append.
-A rejection or success without events leaves no record; retrying evaluates
-the command again.
+#### Command outcomes
 
-The event store answers `command_committed/2` from the entire stream, including
-the prefix covered by a snapshot. A failed lookup returns
-`{error, {command_lookup_failed, Reason}}` without a decision or append.
+`es_kernel:dispatch/1` returns an `es_contract_command_outcome:t()` directly:
+
+| Outcome | Meaning |
+| --- | --- |
+| `{committed, Revision}` | The batch is published. The worker applies it before handling the next command. |
+| `already_committed` | The stream already records this ID. Membership does not give the original revision. |
+| `accepted_noop` | The domain accepted the command without events. |
+| `{rejected, Reason}` | The domain declined the command. |
+| `{failed, Reason}` | This attempt did not publish. An earlier attempt may have committed. |
+| `{unknown, {append, Reason}}` or `{unknown, {transmission, Reason}}` | The store could not confirm publication or the caller lost the reply. |
+
+Retry by resubmitting the original envelope unchanged. Before checking the
+precondition or deciding, the kernel checks `{StreamId, CommandId}` across
+the entire stream, including any snapshot prefix. A failed lookup returns
+`{failed, {command_lookup_failed, Reason}}`. A positive lookup returns
+`already_committed` without comparing payloads. Rejections and no-ops leave
+no record, so retrying can produce a different decision.
+
+The HTTP example returns `200` with `outcome` and, for a new commit, `revision`.
+Revision conflicts return `409` with `expected` and `actual`. An uncertain
+outcome returns `503` with `error: "outcome_unknown"` rather than a definite
+failure. Do not blindly repeat a POST: each request generates a new command ID.
 
 #### Projections
 
@@ -491,13 +515,15 @@ sequenceDiagram
     Agg ->> Store: append(Stream, Revision, Envelopes)
     Store -->> Agg: {ok, NewRevision}
 
-    loop For each Event
-        Agg ->> DomainModule: apply_event(Event, State)
+    Agg -->> AggMgr: {committed, NewRevision}
+    par relay outcome
+        AggMgr -->> Kernel: {committed, NewRevision}
+        Kernel -->> User: {committed, NewRevision}
+    and materialize before next command
+        loop For each Event
+            Agg ->> DomainModule: apply_event(Event, State)
+        end
     end
-
-    Agg -->> AggMgr: command result
-    AggMgr -->> Kernel: command result
-    Kernel -->> User: command result
 ```
 
 #### Domain runtimes
@@ -540,8 +566,8 @@ handle_command(Descriptor, Command, State) -> {ok, Decision} | {error, Failure}.
 apply_event(Descriptor, Event, State) -> {ok, NewState} | {error, Failure}.
 ```
 
-A business rejection returns `{error, Reason}` to the caller. A failed decision
-returns `{error, {runtime_failure, Failure}}` and stops the worker. Neither case
+A business rejection returns `{rejected, Reason}` to the caller. A failed decision
+returns `{failed, {execution_failed, Failure}}` and stops the worker. Neither case
 publishes events. Failure to initialize or replay prevents activation. Failure
 to apply after append stops the worker without rolling back the committed batch.
 
@@ -627,13 +653,12 @@ This helps:
 Passivation is configured via a `timeout` value when the aggregate is started (defaults to 5000 ms):
 
 ```erlang
-es_kernel_aggregate:start_link(Module, Store, Id, #{timeout => 10000}).
+es_kernel_aggregate:start_link(Type, Id, Store, #{timeout => 10000}).
 ```
 
 When no messages are received within the timeout window:
 
-- A passivate message is sent to the process.
-- The aggregate process exits normally (`stop`).
+- The `gen_server` receive timeout expires and the worker exits normally.
 - Its state is discarded.
 - Future commands will cause the manager to rehydrate it from persisted events.
 
@@ -697,8 +722,10 @@ The aggregate manager maintains a mapping of `{AggregateType, AggregateId}` to a
 Different active aggregates can execute commands concurrently. Each aggregate
 processes its own commands serially, in the order the manager sends them.
 Starting a cold aggregate (including replay) still blocks the manager.
-If an aggregate dies before replying, its pending calls fail with
-`{error, {aggregate_down, Reason}}`; the manager does not retry them.
+If an aggregate dies before replying, its pending calls return
+`{unknown, {transmission, Reason}}`; the manager does not retry them.
+A failed activation instead returns `{failed, {resolution_failed, Reason}}`
+because the command was never sent to the worker.
 
 ```mermaid
 flowchart LR

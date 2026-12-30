@@ -17,21 +17,30 @@ io:format(" -> ~p~n", [Started]),
 
 AccountId = <<"123">>,
 
-Dispatch = fun(Type, Amount) ->
+NewCommand = fun(Type, Amount) ->
     Command = es_contract_command:new(Type, 1, #{amount => Amount}),
-    Envelope = es_contract_command_envelope:new({bank_account, AccountId}, Command),
-    es_kernel:dispatch(Envelope)
+    es_contract_command_envelope:new({bank_account, AccountId}, Command)
+end,
+Dispatch = fun(Envelope) ->
+    Outcome = es_kernel:dispatch(Envelope),
+    io:format(" -> ~p~n", [Outcome]),
+    Outcome
 end,
 
 io:format("[2] deposit $100~n", []),
-io:format(" -> ~p~n", [Dispatch(deposit, 100)]),
+Deposit = NewCommand(deposit, 100),
+{committed, 1} = Dispatch(Deposit),
 
 io:format("[3] withdraw $10~n", []),
-io:format(" -> ~p~n", [Dispatch(withdraw, 10)]),
+{committed, 2} = Dispatch(NewCommand(withdraw, 10)),
 
-io:format("[4] withdraw $1000 (should fail)~n", []),
-io:format(" -> ~p~n", [Dispatch(withdraw, 1000)]),
+io:format("[4] retry the original deposit without crediting it again~n", []),
+already_committed = Dispatch(Deposit),
 
-timer:sleep(500),
+io:format("[5] withdraw $1000 (business rejection)~n", []),
+{rejected, insufficient_funds} = Dispatch(NewCommand(withdraw, 1000)),
+
+%% An accepted_noop publishes no events. A failed attempt did not publish;
+%% an unknown one might have. Reuse the same envelope for any retry.
 
 ok.

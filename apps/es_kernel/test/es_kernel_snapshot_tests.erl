@@ -105,11 +105,11 @@ add_and_recover(Store) ->
         )
     end,
     {ok, Writer} = es_kernel_aggregate:start_link(?TYPE, Id, Store, #{snapshot_interval => 1}),
-    ?assertEqual(ok, Send(Writer, add, 5)),
-    ?assertEqual(ok, Send(Writer, add, 7)),
-    ?assertEqual(ok, Send(Writer, check, 12)),
+    ?assertEqual({committed, 1}, Send(Writer, add, 5)),
+    ?assertEqual({committed, 2}, Send(Writer, add, 7)),
+    ?assertEqual(accepted_noop, Send(Writer, check, 12)),
     ok = gen_server:stop(Writer),
     {ok, Reader} = es_kernel_aggregate:start_link(?TYPE, Id, Store),
-    ?assertEqual(ok, Send(Reader, check, 12)),
+    ?assertEqual(accepted_noop, Send(Reader, check, 12)),
     ok = gen_server:stop(Reader),
     Stream.

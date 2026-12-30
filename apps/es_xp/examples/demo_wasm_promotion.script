@@ -56,18 +56,18 @@ Dispatch = fun(Type, Payload) ->
 end,
 
 io:format("[2] open a campaign with a 1000 credit budget~n", []),
-ok = Dispatch(open_campaign, #{<<"budget">> => 1000}),
+{committed, 1} = Dispatch(open_campaign, #{<<"budget">> => 1000}),
 
 io:format("[3] grant a gold customer 20% of a 200 credit cart~n", []),
 Claim = #{<<"customer_id">> => <<"alice">>, <<"cart_total">> => 200, <<"tier">> => <<"gold">>},
-ok = Dispatch(claim_discount, Claim),
+{committed, 2} = Dispatch(claim_discount, Claim),
 
-io:format("[4] reject the duplicate claim~n", []),
-{error, <<"already_claimed">>} = Dispatch(claim_discount, Claim),
+io:format("[4] reject a new command for the same customer's claim~n", []),
+{rejected, <<"already_claimed">>} = Dispatch(claim_discount, Claim),
 
 io:format("[5] wait for passivation, then reject it again after WASM replay~n", []),
 timer:sleep(5500),
-{error, <<"already_claimed">>} = Dispatch(claim_discount, Claim),
+{rejected, <<"already_claimed">>} = Dispatch(claim_discount, Claim),
 
 io:format(" -> QuickJS decided commands and replayed persisted events successfully~n", []),
 ok.

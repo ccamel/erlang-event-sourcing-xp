@@ -1,6 +1,11 @@
 -module(es_xp_http).
 -moduledoc """
 HTTP API for the event-sourcing example.
+
+Successful commands return `ok: true` and an `outcome`. Only `committed`
+includes the new account revision. The balance projection may still lag.
+`outcome_unknown` means the command may have committed; do not blindly
+repeat the POST, as each request creates a new command ID.
 """.
 
 -behaviour(cowboy_handler).
@@ -16,6 +21,10 @@ HTTP API for the event-sourcing example.
     code_change/3,
     init/2
 ]).
+
+-ifdef(TEST).
+-export([dispatch_response/1]).
+-endif.
 
 -define(LISTENER, es_xp_http_listener).
 
@@ -92,7 +101,8 @@ handle_post(Action, Req0) when Action =:= deposit; Action =:= withdraw ->
         {ok, Amount, Req1} ->
             Command = es_contract_command:new(Action, 1, #{amount => Amount}),
             Envelope = es_contract_command_envelope:new({bank_account, AccountId}, Command),
-            reply_dispatch(es_kernel:dispatch(Envelope), Req1);
+            {Status, Body} = dispatch_response(es_kernel:dispatch(Envelope)),
+            reply_json(Status, Body, Req1);
         {error, Req1} ->
             reply_json(400, #{error => <<"invalid_request">>}, Req1)
     end;
@@ -115,22 +125,25 @@ read_amount(Req0) ->
             {error, Req1}
     end.
 
-reply_dispatch(ok, Req0) ->
-    reply_json(200, #{ok => true}, Req0);
-reply_dispatch({error, insufficient_funds}, Req0) ->
-    reply_json(422, #{error => <<"insufficient_funds">>}, Req0);
-reply_dispatch({error, invalid_command}, Req0) ->
-    reply_json(400, #{error => <<"invalid_command">>}, Req0);
-reply_dispatch({error, {wrong_expected_sequence, Expected, Actual}}, Req0) ->
-    reply_json(
-        409,
-        #{
-            error => <<"wrong_expected_sequence">>, expected => Expected, actual => Actual
-        },
-        Req0
-    );
-reply_dispatch({error, _Reason}, Req0) ->
-    reply_json(500, #{error => <<"internal_error">>}, Req0).
+-spec dispatch_response(es_contract_command_outcome:t()) -> {pos_integer(), map()}.
+dispatch_response({committed, Revision}) ->
+    {200, #{ok => true, outcome => <<"committed">>, revision => Revision}};
+dispatch_response(Outcome) when Outcome =:= already_committed; Outcome =:= accepted_noop ->
+    {200, #{ok => true, outcome => atom_to_binary(Outcome)}};
+dispatch_response({rejected, insufficient_funds}) ->
+    {422, #{error => <<"insufficient_funds">>}};
+dispatch_response({rejected, invalid_command}) ->
+    {400, #{error => <<"invalid_command">>}};
+dispatch_response({rejected, _Reason}) ->
+    {422, #{error => <<"command_rejected">>}};
+dispatch_response({failed, {Conflict, Expected, Actual}}) when
+    Conflict =:= wrong_expected_revision; Conflict =:= precondition_failed
+->
+    {409, #{error => atom_to_binary(Conflict), expected => Expected, actual => Actual}};
+dispatch_response({failed, _Reason}) ->
+    {500, #{error => <<"internal_error">>}};
+dispatch_response({unknown, _Uncertainty}) ->
+    {503, #{error => <<"outcome_unknown">>}}.
 
 reply_options(Req0) ->
     cowboy_req:reply(204, cors_headers(), Req0).

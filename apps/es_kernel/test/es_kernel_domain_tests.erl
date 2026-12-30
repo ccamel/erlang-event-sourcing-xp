@@ -26,10 +26,10 @@ replay_without_snapshot() ->
                 es_contract_command:new(credit_pair, 1, {1, 1}),
                 #{expected_revision => 0, metadata => Metadata}
             ),
-        ?assertEqual(ok, es_kernel_aggregate:execute(Pid, Command)),
-        ?assertEqual(ok, es_kernel_aggregate:execute(Pid, Command)),
-        ?assertEqual({error, insufficient_balance}, execute(Pid, Id, withdraw, 17)),
-        ?assertEqual(ok, execute(Pid, Id, idle, undefined)),
+        ?assertEqual({committed, 2}, es_kernel_aggregate:execute(Pid, Command)),
+        ?assertEqual(already_committed, es_kernel_aggregate:execute(Pid, Command)),
+        ?assertEqual({rejected, insufficient_balance}, execute(Pid, Id, withdraw, 17)),
+        ?assertEqual(accepted_noop, execute(Pid, Id, idle, undefined)),
         [First, Second] = events(Stream),
         ?assertEqual([1, 2], [Seq || #{headers := #{sequence := Seq}} <- [First, Second]]),
         lists:foreach(
@@ -52,8 +52,8 @@ replay_without_snapshot() ->
         ?assertEqual(not_found, es_kernel_store:load_snapshot(?STORE, Stream, 2))
     end),
     with_aggregate(Id, #{}, fun(Pid) ->
-        ?assertEqual(ok, execute(Pid, Id, withdraw, 16)),
-        ?assertEqual({error, insufficient_balance}, execute(Pid, Id, withdraw, 1)),
+        ?assertEqual({committed, 3}, execute(Pid, Id, withdraw, 16)),
+        ?assertEqual({rejected, insufficient_balance}, execute(Pid, Id, withdraw, 1)),
         ?assertMatch(
             [
                 #{headers := #{sequence := 1}, data := #{payload := {credit, 3}}},
@@ -69,15 +69,15 @@ replay_without_version_callback() ->
     Id = <<"unversioned">>,
     Stream = {?TYPE, Id},
     with_aggregate(Id, #{snapshot_interval => 2}, fun(Pid) ->
-        ?assertEqual(ok, execute(Pid, Id, credit, 2)),
-        ?assertEqual(ok, execute(Pid, Id, credit, 3)),
-        ?assertEqual(ok, execute(Pid, Id, credit, 1)),
+        ?assertEqual({committed, 1}, execute(Pid, Id, credit, 2)),
+        ?assertEqual({committed, 2}, execute(Pid, Id, credit, 3)),
+        ?assertEqual({committed, 3}, execute(Pid, Id, credit, 1)),
         ?assertEqual(not_found, es_kernel_store:load_snapshot(?STORE, Stream, 3)),
         ok = es_kernel_store:store_snapshot(?STORE, es_contract_snapshot:new(Stream, 3, 1, 0, 0))
     end),
     with_aggregate(Id, #{}, fun(Pid) ->
-        ?assertEqual(ok, execute(Pid, Id, withdraw, 28)),
-        ?assertEqual({error, insufficient_balance}, execute(Pid, Id, withdraw, 1)),
+        ?assertEqual({committed, 4}, execute(Pid, Id, withdraw, 28)),
+        ?assertEqual({rejected, insufficient_balance}, execute(Pid, Id, withdraw, 1)),
         ?assertMatch(
             [#{headers := #{sequence := 4}, data := #{payload := {debit, 28}}}],
             lists:nthtail(3, events(Stream))
@@ -89,11 +89,11 @@ retry_without_events() ->
     Check = envelope(Id, check_balance, 10),
     Debit = envelope(Id, withdraw, 12),
     with_aggregate(Id, #{}, fun(Pid) ->
-        ?assertEqual(ok, es_kernel_aggregate:execute(Pid, Check)),
-        ?assertEqual({error, insufficient_balance}, es_kernel_aggregate:execute(Pid, Debit)),
-        ok = execute(Pid, Id, credit, 2),
-        ?assertEqual({error, balance_mismatch}, es_kernel_aggregate:execute(Pid, Check)),
-        ?assertEqual(ok, es_kernel_aggregate:execute(Pid, Debit))
+        ?assertEqual(accepted_noop, es_kernel_aggregate:execute(Pid, Check)),
+        ?assertEqual({rejected, insufficient_balance}, es_kernel_aggregate:execute(Pid, Debit)),
+        {committed, 1} = execute(Pid, Id, credit, 2),
+        ?assertEqual({rejected, balance_mismatch}, es_kernel_aggregate:execute(Pid, Check)),
+        ?assertEqual({committed, 2}, es_kernel_aggregate:execute(Pid, Debit))
     end),
     ?assertMatch(
         [#{data := #{payload := {credit, 6}}}, #{data := #{payload := {debit, 12}}}],
@@ -149,14 +149,15 @@ history_test() ->
             )
         end,
         try
-            ?assertEqual(ok, Send(check, Total)),
+            ?assertEqual(accepted_noop, Send(check, Total)),
             Current = es_contract_event:new(credited, 3, #{amount => 1}),
             lists:foreach(
                 fun({Bad, Reason}) ->
                     ?assertEqual(
-                        {error, {invalid_emission, Reason}}, Send(emit, [Current, Bad, Current])
+                        {failed, {event_validation_failed, 2, Reason}},
+                        Send(emit, [Current, Bad, Current])
                     ),
-                    ?assertEqual(ok, Send(check, Total)),
+                    ?assertEqual(accepted_noop, Send(check, Total)),
                     ?assertEqual(History, events(Stream))
                 end,
                 [
@@ -167,7 +168,7 @@ history_test() ->
                 ]
             ),
             Monitor = monitor(process, Pid),
-            ?assertExit(_, Send(crash, undefined)),
+            ?assertMatch({unknown, {transmission, {badarith, _}}}, Send(crash, undefined)),
             ?assertMatch({badarith, _}, down(Monitor)),
             ?assertEqual(History, events(Stream))
         after
@@ -208,7 +209,8 @@ failure_lifecycle_test() ->
         {ok, Pid} = start_unlinked(?TYPE, Id),
         Ref = monitor(process, Pid),
         ?assertEqual(
-            {error, {runtime_failure, {execution_failed, trap}}}, execute(Pid, Id, fail, undefined)
+            {failed, {execution_failed, {execution_failed, trap}}},
+            execute(Pid, Id, fail, undefined)
         ),
         ?assertEqual(normal, down(Ref)),
         ?assertEqual([], events({?TYPE, Id})),
@@ -216,8 +218,8 @@ failure_lifecycle_test() ->
         Cmd = es_contract_command_envelope:new(Stream, es_contract_command:new(credit, 1, 2)),
         {ok, Writer} = start_unlinked(apply_failure, Id),
         Monitor = monitor(process, Writer),
-        ?assertExit(_, es_kernel_aggregate:execute(Writer, Cmd)),
-        ?assertMatch({{runtime_failure, timeout}, _}, down(Monitor)),
+        ?assertEqual({committed, 1}, es_kernel_aggregate:execute(Writer, Cmd)),
+        ?assertEqual({evolution_failed, 1, timeout}, down(Monitor)),
         ?assertEqual(
             {error, {rehydration_failed, {evolution_failed, 1, timeout}}},
             start_unlinked(apply_failure, Id)

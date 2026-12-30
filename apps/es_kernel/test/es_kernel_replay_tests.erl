@@ -61,9 +61,11 @@ suffixes() ->
             {ok, Worker} = start(Stream),
             try
                 ?assertEqual([head, {snapshot, 110} | Origin], observations()),
-                ?assertEqual(ok, es_kernel_aggregate:execute(Worker, First)),
+                ?assertEqual(already_committed, es_kernel_aggregate:execute(Worker, First)),
                 ?assertEqual([lookup], observations()),
-                ?assertEqual(ok, es_kernel_aggregate:execute(Worker, check(Stream, total(110)))),
+                ?assertEqual(
+                    accepted_noop, es_kernel_aggregate:execute(Worker, check(Stream, total(110)))
+                ),
                 ?assertEqual([lookup, decide], observations())
             after
                 gen_server:stop(Worker)
@@ -111,7 +113,7 @@ lookup_failure() ->
         lists:foreach(
             fun(Command) ->
                 ?assertEqual(
-                    {error, {command_lookup_failed, {storage_failure, unavailable}}},
+                    {failed, {command_lookup_failed, {storage_failure, unavailable}}},
                     es_kernel_aggregate:execute(Worker, Command)
                 ),
                 ?assertEqual([lookup], observations())
