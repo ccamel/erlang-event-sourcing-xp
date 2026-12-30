@@ -22,7 +22,7 @@ a fresh READ COMMITTED snapshot, including across connection manager restarts.
 -behaviour(es_contract_event_store).
 -behaviour(es_contract_snapshot_store).
 
--export([start/0, stop/0, start_link/0, append/3, fold/4, fold_all/3, store/1, load_latest/2]).
+-export([start/0, stop/0, start_link/0, append/3, store/1, load_latest/2]).
 -export([head/1, global_head/0, command_committed/2, read_stream/3, read_all/2]).
 -export_type([stream_id/0, sequence/0, revision/0, event/0, snapshot/0, position/0]).
 
@@ -183,7 +183,8 @@ execute_statements(Connection, [Statement | Rest]) ->
             error(Reason)
     end.
 
--spec append(stream_id(), revision(), [event()]) -> {ok, revision()} | {error, term()}.
+-spec append(stream_id(), revision(), [event()]) ->
+    {ok, revision()} | {error, es_contract_event_store:append_error()}.
 append(Stream, Expected, Events) ->
     maybe
         {ok, Id} ?= es_contract_event_store:validate_batch(Stream, Expected, Events),
@@ -208,7 +209,7 @@ append_locked(C, Key, Id, Expected, Events) ->
             end
     end.
 
--spec head(stream_id()) -> {ok, revision()} | {error, term()}.
+-spec head(stream_id()) -> {ok, revision()} | {error, es_contract_event_store:read_error()}.
 head(Stream) ->
     es_store_postgres_pool:run(fun(C) ->
         Key = stream_key(Stream),
@@ -218,7 +219,7 @@ head(Stream) ->
         {ok, Head}
     end).
 
--spec global_head() -> {ok, position() | empty} | {error, term()}.
+-spec global_head() -> {ok, position() | empty} | {error, es_contract_event_store:read_error()}.
 global_head() ->
     es_store_postgres_pool:run(fun(C) ->
         case query(C, "SELECT MAX(position) FROM es_events", []) of
@@ -228,7 +229,7 @@ global_head() ->
     end).
 
 -spec command_committed(stream_id(), es_contract_command_envelope:id()) ->
-    {ok, boolean()} | {error, term()}.
+    {ok, boolean()} | {error, es_contract_event_store:read_error()}.
 command_committed(Stream, Id) ->
     es_store_postgres_pool:run(fun(C) -> {ok, committed(C, stream_key(Stream), Id)} end).
 
@@ -370,12 +371,13 @@ type_to_binary(Type) when is_atom(Type) -> atom_to_binary(Type, utf8);
 type_to_binary(Type) when is_binary(Type) -> Type.
 
 -spec read_stream(stream_id(), es_contract_range:range(), pos_integer()) ->
-    {ok, [event()]} | {error, term()}.
+    {ok, [event()]} | {error, es_contract_event_store:read_error()}.
 read_stream(Stream, Range, Limit) ->
     page({stream, Stream}, Range, Limit).
 
 -spec read_all(es_contract_range:range(), pos_integer()) ->
-    {ok, [{position(), event()}]} | {error, term()}.
+    {ok, [es_contract_event_store:positioned_event()]}
+    | {error, es_contract_event_store:read_error()}.
 read_all(Range, Limit) ->
     page(global, Range, Limit).
 
@@ -452,32 +454,6 @@ validate_event(Event, Key, Columns) ->
             false -> {error, inconsistent_event_columns}
         end
     end.
-
--spec fold(
-    stream_id(), fun((event(), sequence(), term()) -> term()), term(), es_contract_range:range()
-) ->
-    {ok, term()} | {error, term()}.
-fold(Stream, Fun, Acc, Range) ->
-    reduce(read_stream(Stream, Range, ?MAX_BIGINT), Fun, Acc).
-
--spec fold_all(fun((event(), position(), term()) -> term()), term(), es_contract_range:range()) ->
-    {ok, term()} | {error, term()}.
-fold_all(Fun, Acc, Range) ->
-    reduce(read_all(Range, ?MAX_BIGINT), Fun, Acc).
-
-%% Do not hold the loan across arbitrary consumer code.
-reduce({ok, Items}, Fun, Initial) ->
-    Step = fun
-        ({Position, Event}, Acc) -> Fun(Event, Position, Acc);
-        (#{headers := #{sequence := Seq}} = Event, Acc) -> Fun(Event, Seq, Acc)
-    end,
-    try
-        {ok, lists:foldl(Step, Initial, Items)}
-    catch
-        Class:Reason -> {error, {Class, Reason}}
-    end;
-reduce({error, _} = Error, _, _) ->
-    Error.
 
 -spec store(snapshot()) -> ok | {error, es_contract_snapshot_store:store_error()}.
 store(Snapshot) ->

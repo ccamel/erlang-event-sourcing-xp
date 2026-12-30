@@ -4,7 +4,7 @@ Volatile, single-node journal. Events are native Erlang terms. One caller-side
 `ets:insert_new/2` publishes the stream rows, global references and command key.
 The journal lock serializes publication and head capture. No process can finish
 an abandoned append on the writer's behalf. Readers pin a table and an immutable
-prefix, then walk ordered keys without holding the lock across consumer code.
+prefix, then walk ordered keys without holding the lock.
 
 The application owns the tables. Stop consumers and discard external snapshots,
 views and checkpoints before explicitly stopping and starting a new journal.
@@ -14,7 +14,7 @@ views and checkpoints before explicitly stopping and starting a new journal.
 -behaviour(es_contract_snapshot_store).
 
 -export([start/0, stop/0, open/0, close/0, append/3, command_committed/2, head/1, global_head/0]).
--export([read_stream/3, read_all/2, fold/4, fold_all/3, store/1, load_latest/2]).
+-export([read_stream/3, read_all/2, store/1, load_latest/2]).
 -export_type([event/0, stream_id/0, sequence/0, timestamp/0, snapshot/0, snapshot_data/0]).
 
 -type stream_id() :: es_contract_stream:id().
@@ -121,7 +121,8 @@ tables() ->
 %% This preserves numeric types and equal maps without encoding stream IDs.
 stream(Stream) -> #{Stream => true}.
 
--spec append(stream_id(), revision(), [event()]) -> {ok, revision()} | {error, term()}.
+-spec append(stream_id(), revision(), [event()]) ->
+    {ok, revision()} | {error, es_contract_event_store:append_error()}.
 append(Stream, Revision, Events) ->
     maybe
         {ok, Id} ?= es_contract_event_store:validate_batch(Stream, Revision, Events),
@@ -172,15 +173,15 @@ insert(Table, Rows) -> ets:insert_new(Table, Rows).
 -endif.
 
 -spec command_committed(stream_id(), es_contract_command_envelope:id()) ->
-    {ok, boolean()} | {error, term()}.
+    {ok, boolean()} | {error, es_contract_event_store:read_error()}.
 command_committed(Stream, Id) ->
     with_journal(fun(Table) -> {ok, ets:member(Table, {command, stream(Stream), Id})} end).
 
--spec head(stream_id()) -> {ok, revision()} | {error, term()}.
+-spec head(stream_id()) -> {ok, revision()} | {error, es_contract_event_store:read_error()}.
 head(Stream) ->
     with_journal(fun(Table) -> {ok, horizon(Table, stream(Stream))} end).
 
--spec global_head() -> {ok, position() | empty} | {error, term()}.
+-spec global_head() -> {ok, position() | empty} | {error, es_contract_event_store:read_error()}.
 global_head() ->
     with_journal(fun(Table) ->
         case horizon(Table, global) of
@@ -200,12 +201,13 @@ last(Table, Scope) ->
     end.
 
 -spec read_stream(stream_id(), es_contract_range:range(), pos_integer()) ->
-    {ok, [event()]} | {error, term()}.
+    {ok, [event()]} | {error, es_contract_event_store:read_error()}.
 read_stream(Stream, Range, Limit) ->
     read(stream(Stream), Range, Limit).
 
 -spec read_all(es_contract_range:range(), pos_integer()) ->
-    {ok, [{position(), event()}]} | {error, term()}.
+    {ok, [es_contract_event_store:positioned_event()]}
+    | {error, es_contract_event_store:read_error()}.
 read_all(Range, Limit) ->
     read(global, Range, Limit).
 
@@ -215,15 +217,12 @@ read(Scope, {From, To}, Limit) when
     is_integer(From) andalso From >= 0 andalso
         (To =:= infinity orelse (is_integer(To) andalso To >= From))
 ->
-    scan(Scope, {From, To}, Limit);
-read(_, Range, _) ->
-    {error, {invalid_range, Range}}.
-
-scan(Scope, {From, To}, Limit) ->
     with_journal(fun(Table) ->
         End = min(To, horizon(Table, Scope) + 1),
-        page(Table, Scope, From, End, min(Limit, End - From), [])
-    end).
+        page(Table, Scope, From, End, Limit, [])
+    end);
+read(_, Range, _) ->
+    {error, {invalid_range, Range}}.
 
 page(_, _, From, End, Limit, Acc) when From >= End; Limit =:= 0 ->
     {ok, lists:reverse(Acc)};
@@ -272,27 +271,6 @@ with_journal(Fun) ->
         undefined ->
             ?UNAVAILABLE
     end.
-
--spec fold(
-    stream_id(), fun((event(), sequence(), term()) -> term()), term(), es_contract_range:range()
-) ->
-    {ok, term()} | {error, term()}.
-fold(Stream, Fun, Acc, Range) ->
-    reduce(scan(stream(Stream), Range, infinity), Fun, Acc).
-
--spec fold_all(fun((event(), position(), term()) -> term()), term(), es_contract_range:range()) ->
-    {ok, term()} | {error, term()}.
-fold_all(Fun, Acc, Range) ->
-    reduce(scan(global, Range, infinity), Fun, Acc).
-
-reduce({ok, Rows}, Fun, Acc) ->
-    Step = fun
-        ({Position, Event}, A) -> Fun(Event, Position, A);
-        (#{headers := #{sequence := Seq}} = Event, A) -> Fun(Event, Seq, A)
-    end,
-    {ok, lists:foldl(Step, Acc, Rows)};
-reduce({error, _} = Error, _, _) ->
-    Error.
 
 -spec store(snapshot()) -> ok | {error, es_contract_snapshot_store:store_error()}.
 store(Snapshot) ->

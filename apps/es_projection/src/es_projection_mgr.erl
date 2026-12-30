@@ -42,7 +42,7 @@ stop() ->
 -spec start_projection(StoreContext, ProjectionModule, Options) ->
     {ok, pid()} | {error, Reason}
 when
-    StoreContext :: es_kernel_store:store_context(),
+    StoreContext :: es_kernel_store:t(),
     ProjectionModule :: module(),
     Options :: es_projection:options(),
     Reason :: term().
@@ -113,7 +113,7 @@ code_change(_OldVsn, State, _Extra) ->
     {ok, State}.
 
 -spec start_and_monitor(
-    atom(), es_kernel_store:store_context(), module(), es_projection:options(), state()
+    atom(), es_kernel_store:t(), module(), es_projection:options(), state()
 ) ->
     {reply, {ok, pid()} | {error, term()}, state()}.
 start_and_monitor(ProjectionName, StoreContext, ProjectionModule, Options, State) ->

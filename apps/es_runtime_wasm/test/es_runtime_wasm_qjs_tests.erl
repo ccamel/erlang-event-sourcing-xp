@@ -447,11 +447,11 @@ command(Type) ->
     es_contract_command:new(Type, 1, #{}).
 
 events(Type, Id) ->
-    es_kernel_store:retrieve_events(
-        es_kernel_app:get_store_context(),
-        {Type, Id},
-        es_contract_range:new(0, infinity)
-    ).
+    Store = es_kernel_app:get_store_context(),
+    Stream = {Type, Id},
+    {ok, Head} = es_kernel_store:head(Store, Stream),
+    {ok, Events} = es_kernel_store:read_stream(Store, Stream, {1, infinity}, Head + 1),
+    Events.
 
 aggregate_id() ->
     integer_to_binary(erlang:unique_integer([monotonic, positive])).

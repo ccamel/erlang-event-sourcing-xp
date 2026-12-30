@@ -2,7 +2,7 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
--define(STORE, {es_store_ets, es_store_ets}).
+-define(STORE, es_kernel_store:new(es_store_ets, es_store_ets)).
 -define(STREAM_A, {?MODULE, <<"account-A">>}).
 -define(PROJECTION_PG_SCOPE, es_projection_pg).
 

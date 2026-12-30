@@ -2,7 +2,9 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
--define(STORE, {es_store_ets, es_store_ets}).
+-export([global_head/0, read_all/2]).
+
+-define(STORE, es_kernel_store:new(es_store_ets)).
 -define(STREAM_A, {projection_user, <<"account-A">>}).
 -define(STREAM_B, {projection_order, <<"order-B">>}).
 -define(PROJECTION_PG_SCOPE, es_projection_pg).
@@ -10,6 +12,8 @@
 suite_test_() ->
     Tests = [
         {"run_once_processes_global_log", fun run_once_processes_global_log/0},
+        {"run_once_stops_at_captured_head", fun run_once_stops_at_captured_head/0},
+        {"run_once_reports_journal_failures", fun run_once_reports_journal_failures/0},
         {"run_once_ignores_checkpoints", fun run_once_ignores_checkpoints/0},
         {"run_once_respects_start_position", fun run_once_respects_start_position/0},
         {"run_once_does_not_checkpoint_filtered_events",
@@ -94,6 +98,51 @@ run_once_processes_global_log() ->
     ?assertNot(maps:is_key(position, EventA1)),
     ?assertNot(maps:is_key(position, EventB1)),
     ?assertNot(maps:is_key(position, EventA2)).
+
+run_once_stops_at_captured_head() ->
+    First = es_projection_fixture:event(?STREAM_A, 1, created),
+    Second = es_projection_fixture:event(?STREAM_A, 2, updated),
+    ?assertEqual(
+        {ok, [], undefined},
+        run_after_head(fun() -> {ok, 1} = es_store_ets:append(?STREAM_A, 0, [First]) end)
+    ),
+    ?assertEqual(
+        {ok, [{created, 0}], 0},
+        run_after_head(fun() -> {ok, 2} = es_store_ets:append(?STREAM_A, 1, [Second]) end)
+    ),
+    ?assertEqual(
+        {ok, [{created, 0}, {updated, 1}], 1},
+        es_projection:run_once(?STORE, es_projection_collect, #{})
+    ).
+
+run_once_reports_journal_failures() ->
+    append_sample_events(),
+    ?assertMatch(
+        {error, {read_failed, {storage_failure, _}}},
+        run_after_head(fun es_store_ets:stop/0)
+    ),
+    ?assertMatch(
+        {error, {head_failed, {storage_failure, _}}},
+        es_projection:run_once(?STORE, es_projection_collect, #{})
+    ).
+
+%% Interleave a publication or journal loss between head capture and the first page.
+run_after_head(Action) ->
+    put({?MODULE, after_head}, Action),
+    try
+        es_projection:run_once(es_kernel_store:new(?MODULE), es_projection_collect, #{})
+    after
+        erase({?MODULE, after_head})
+    end.
+
+global_head() ->
+    Head = es_store_ets:global_head(),
+    Action = get({?MODULE, after_head}),
+    Action(),
+    Head.
+
+read_all(Range, Limit) ->
+    es_store_ets:read_all(Range, Limit).
 
 run_once_ignores_checkpoints() ->
     append_sample_events(),

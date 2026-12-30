@@ -1,41 +1,37 @@
 -module(es_kernel_store).
 -moduledoc """
-Kernel API for event and snapshot storage.
-
-This module provides:
-- The `store_context()` type identifying the backend modules
-- Storage operations delegated to the backends
-
-A `store_context()` tuple `{EventStore, SnapshotStore}` identifies the backend modules.
-Both may be the same module if it implements both event and snapshot storage.
-`SnapshotStore` is `undefined` when snapshots are not configured.
+Event and optional snapshot storage. Page reads accept open-ended ranges.
+For a fold the caller first captures a published head and supplies a finite
+half-open range within that prefix. Reducers run in the caller, outside the
+backend, and can continue, halt successfully or report an error.
 """.
+
+-export([new/1, new/2, monitor_journal/1, has_snapshot_store/1]).
+-export([append/4, command_committed/3, head/2, global_head/1, read_stream/4, read_all/3]).
+-export([fold/5, fold_all/4, store_snapshot/2, load_snapshot/3]).
+-export_type([t/0, step/2, folder/3, fold_error/1, fold_result/2]).
 
 -define(PROJECTION_PG_SCOPE, es_projection_pg).
+-define(PAGE_SIZE, 256).
 
--export([
-    monitor_journal/1,
-    append/4,
-    fold/5,
-    fold_all/3,
-    fold_all/4,
-    retrieve_events/3,
-    has_snapshot_store/1,
-    store_snapshot/2,
-    load_snapshot/3
-]).
+-type t() :: #{event_store := module(), snapshot_store => module()}.
+-type step(Acc, Reason) :: {cont, Acc} | {halt, Acc} | {error, Reason}.
+-type folder(Item, Acc, Reason) :: fun((Item, Acc) -> step(Acc, Reason)).
+-type fold_error(Reason) ::
+    {read_failed, es_contract_event_store:read_error()} | {consumer_failed, Reason}.
+-type fold_result(Acc, Reason) :: {ok, Acc} | {error, fold_error(Reason)}.
 
--export_type([store_context/0]).
+-spec new(module()) -> t().
+new(EventStore) ->
+    #{event_store => EventStore}.
 
--type store_backend() :: module().
--type store_context() :: {store_backend(), store_backend() | undefined}.
+-spec new(module(), module()) -> t().
+new(EventStore, SnapshotStore) ->
+    #{event_store => EventStore, snapshot_store => SnapshotStore}.
 
--doc """
-Tie a materialization to the lifetime of a volatile journal. A persistent
-journal has no process lifetime: losing a connection does not invalidate it.
-""".
--spec monitor_journal(store_context()) -> ok.
-monitor_journal({Module, _}) ->
+-doc "Tie a materialization to the lifetime of a volatile journal.".
+-spec monitor_journal(t()) -> ok.
+monitor_journal(#{event_store := Module}) ->
     case persistent_term:get({es_contract_event_store, Module}, undefined) of
         #{owner := Owner} ->
             _ = erlang:monitor(process, Owner, [{tag, journal_down}]),
@@ -44,164 +40,118 @@ monitor_journal({Module, _}) ->
             ok
     end.
 
--doc """
-Atomically append a contiguous batch at the expected stream sequence.
-`0` means an empty stream; the first event has sequence `1`.
-Backend conflicts and committed-command errors are returned unchanged.
-""".
--spec append(StoreContext, StreamId, ExpectedSequence, Events) ->
-    {ok, NewSequence} | {error, Reason}
-when
-    StoreContext :: store_context(),
-    StreamId :: es_contract_stream:id(),
-    ExpectedSequence :: es_contract_aggregate:revision(),
-    Events :: [es_contract_event_envelope:t()],
-    NewSequence :: es_contract_aggregate:revision(),
-    Reason :: term().
-append({EventModule, _} = StoreContext, StreamId, ExpectedSequence, Events) ->
-    case es_contract_event_store:validate_append(StreamId, ExpectedSequence, Events) of
-        ok ->
-            case EventModule:append(StreamId, ExpectedSequence, Events) of
-                {ok, _} = Result ->
-                    case Events of
-                        [] -> ok;
-                        _ -> notify_projections(StoreContext)
-                    end,
-                    Result;
-                {error, _} = Error ->
-                    Error
-            end;
-        {error, _} = Error ->
-            Error
+-spec append(t(), es_contract_stream:id(), es_contract_aggregate:revision(), [
+    es_contract_event_envelope:t()
+]) ->
+    {ok, es_contract_aggregate:revision()} | {error, es_contract_event_store:append_error()}.
+append(#{event_store := Module} = Store, Stream, Revision, Events) ->
+    case Module:append(Stream, Revision, Events) of
+        {ok, _} = Result when Events =/= [] ->
+            notify_projections(Store),
+            Result;
+        Result ->
+            Result
     end.
 
--spec notify_projections(store_context()) -> ok.
-notify_projections(StoreContext) ->
+notify_projections(Store) ->
     case erlang:whereis(?PROJECTION_PG_SCOPE) of
         undefined ->
             ok;
         _Pid ->
-            Members = pg:get_members(?PROJECTION_PG_SCOPE, {es_projection_wakeup, StoreContext}),
-            lists:foreach(fun(Pid) -> Pid ! events_appended end, Members),
-            ok
-    end.
--doc """
-Folds events from the event store into an accumulator using the specified persistence module.
-
-This is the core operation for event replay and state reconstruction. The backend
-retrieves events within the specified range and applies the fold function in sequence order.
-""".
--spec fold(StoreContext, StreamId, Fun, Acc0, Range) -> {ok, Acc1} | {error, Reason} when
-    StoreContext :: store_context(),
-    StreamId :: es_contract_stream:id(),
-    Fun :: fun(
-        (
-            Event :: es_contract_event_envelope:t(),
-            Sequence :: es_contract_stream:sequence(),
-            AccIn
-        ) -> AccOut
-    ),
-    Acc0 :: term(),
-    Range :: es_contract_range:range(),
-    Acc1 :: term(),
-    AccIn :: term(),
-    AccOut :: term(),
-    Reason :: term().
-fold({EventModule, _}, StreamId, Fun, InitialResult, Range) ->
-    EventModule:fold(StreamId, Fun, InitialResult, Range).
-
--doc """
-Folds all events across all streams into an accumulator using the specified persistence module.
-
-The backend retrieves events globally, ordered by their assigned positions, and applies the
-fold function.
-""".
--spec fold_all(StoreContext, Fun, Range) -> {ok, Acc1} | {error, Reason} when
-    StoreContext :: store_context(),
-    Fun :: fun(
-        (
-            Event :: es_contract_event_envelope:t(),
-            Position :: es_contract_event_store:position(),
-            AccIn
-        ) -> AccOut
-    ),
-    Range :: es_contract_range:range(),
-    Acc1 :: term(),
-    AccIn :: term(),
-    AccOut :: term(),
-    Reason :: term().
-fold_all({EventModule, _}, Fun, Range) ->
-    EventModule:fold_all(Fun, #{}, Range).
-
--spec fold_all(StoreContext, Fun, Acc0, Range) -> {ok, Acc1} | {error, Reason} when
-    StoreContext :: store_context(),
-    Fun :: fun(
-        (
-            Event :: es_contract_event_envelope:t(),
-            Position :: es_contract_event_store:position(),
-            AccIn
-        ) -> AccOut
-    ),
-    Acc0 :: term(),
-    Range :: es_contract_range:range(),
-    Acc1 :: term(),
-    AccIn :: term(),
-    AccOut :: term(),
-    Reason :: term().
-fold_all({EventModule, _}, Fun, InitialResult, Range) ->
-    EventModule:fold_all(Fun, InitialResult, Range).
-
--doc """
-Retrieves events for a given stream using the specified store module and range.
-
-This is a convenience wrapper around fold/5 that collects all events into a list.
-""".
--spec retrieve_events(StoreContext, StreamId, Range) -> Result when
-    StoreContext :: store_context(),
-    StreamId :: es_contract_stream:id(),
-    Range :: es_contract_range:range(),
-    Result :: [es_contract_event_envelope:t()].
-retrieve_events(StoreContext, StreamId, Range) ->
-    case
-        fold(
-            StoreContext,
-            StreamId,
-            fun(Event, _Seq, Acc) -> [Event | Acc] end,
-            [],
-            Range
-        )
-    of
-        {ok, Events} -> lists:reverse(Events);
-        {error, Reason} -> erlang:error(Reason)
+            Members = pg:get_members(?PROJECTION_PG_SCOPE, {es_projection_wakeup, Store}),
+            lists:foreach(fun(Pid) -> Pid ! events_appended end, Members)
     end.
 
--doc "Whether a snapshot backend is configured.".
--spec has_snapshot_store(store_context()) -> boolean().
-has_snapshot_store({_, SnapshotModule}) ->
-    SnapshotModule =/= undefined.
+-spec command_committed(t(), es_contract_stream:id(), es_contract_command_envelope:id()) ->
+    {ok, boolean()} | {error, es_contract_event_store:read_error()}.
+command_committed(#{event_store := Module}, Stream, CommandId) ->
+    Module:command_committed(Stream, CommandId).
 
--doc """
-Store a snapshot with the snapshot backend of `StoreContext`.
+-spec head(t(), es_contract_stream:id()) ->
+    {ok, es_contract_aggregate:revision()} | {error, es_contract_event_store:read_error()}.
+head(#{event_store := Module}, Stream) ->
+    Module:head(Stream).
 
-A failure only means the snapshot was not persisted: events remain the source
-of truth.
-""".
--spec store_snapshot(store_context(), es_contract_snapshot:t()) ->
-    ok
-    | {error, snapshot_store_not_configured | es_contract_snapshot_store:store_error()}.
-store_snapshot({_, undefined}, _) ->
-    {error, snapshot_store_not_configured};
-store_snapshot({_, SnapshotModule}, Snapshot) ->
-    SnapshotModule:store(Snapshot).
+-spec global_head(t()) ->
+    {ok, es_contract_event_store:position() | empty}
+    | {error, es_contract_event_store:read_error()}.
+global_head(#{event_store := Module}) ->
+    Module:global_head().
 
--doc "Load the latest retained snapshot of a stream at or below `MaxRevision`.".
--spec load_snapshot(
-    store_context(), es_contract_stream:id(), es_contract_aggregate:revision()
-) ->
+-spec read_stream(t(), es_contract_stream:id(), es_contract_range:range(), pos_integer()) ->
+    {ok, [es_contract_event_envelope:t()]} | {error, es_contract_event_store:read_error()}.
+read_stream(#{event_store := Module}, Stream, Range, Limit) ->
+    Module:read_stream(Stream, Range, Limit).
+
+-spec read_all(t(), es_contract_range:range(), pos_integer()) ->
+    {ok, [es_contract_event_store:positioned_event()]}
+    | {error, es_contract_event_store:read_error()}.
+read_all(#{event_store := Module}, Range, Limit) ->
+    Module:read_all(Range, Limit).
+
+-doc "Reduce historical envelopes in stream sequence order without consulting the head.".
+-spec fold(
+    t(),
+    es_contract_stream:id(),
+    es_contract_range:bounded(),
+    folder(es_contract_event_envelope:t(), Acc, Reason),
+    Acc
+) -> fold_result(Acc, Reason).
+fold(Store, Stream, Range, Fun, Acc) ->
+    Read = fun(Page) -> read_stream(Store, Stream, Page, ?PAGE_SIZE) end,
+    fold_pages(Read, Range, Fun, Acc).
+
+-doc "Reduce `{Position, Envelope}` pairs in global order, allowing gaps in positions.".
+-spec fold_all(
+    t(),
+    es_contract_range:bounded(),
+    folder(es_contract_event_store:positioned_event(), Acc, Reason),
+    Acc
+) -> fold_result(Acc, Reason).
+fold_all(Store, Range, Fun, Acc) ->
+    Read = fun(Page) -> read_all(Store, Page, ?PAGE_SIZE) end,
+    fold_pages(Read, Range, Fun, Acc).
+
+fold_pages(Read, {From, To} = Range, Fun, Acc) when
+    is_integer(From), From >= 0, is_integer(To), From < To
+->
+    case Read(Range) of
+        {ok, []} -> {ok, Acc};
+        {ok, Page} -> reduce(Page, Read, To, Fun, Acc);
+        {error, Reason} -> {error, {read_failed, Reason}}
+    end;
+fold_pages(_, {N, N}, _, Acc) when is_integer(N), N >= 0 ->
+    {ok, Acc};
+fold_pages(_, Range, _, _) ->
+    {error, {read_failed, {invalid_range, Range}}}.
+
+reduce([Item | Rest], Read, To, Fun, Acc) ->
+    case Fun(Item, Acc) of
+        {cont, Next} when Rest =:= [] -> fold_pages(Read, {successor(Item), To}, Fun, Next);
+        {cont, Next} -> reduce(Rest, Read, To, Fun, Next);
+        {halt, Final} -> {ok, Final};
+        {error, Reason} -> {error, {consumer_failed, Reason}}
+    end.
+
+successor(#{headers := #{sequence := Sequence}}) -> Sequence + 1;
+successor({Position, _}) -> Position + 1.
+
+-spec has_snapshot_store(t()) -> boolean().
+has_snapshot_store(Store) ->
+    is_map_key(snapshot_store, Store).
+
+-spec store_snapshot(t(), es_contract_snapshot:t()) ->
+    ok | {error, snapshot_store_not_configured | es_contract_snapshot_store:store_error()}.
+store_snapshot(#{snapshot_store := Module}, Snapshot) ->
+    Module:store(Snapshot);
+store_snapshot(#{}, _) ->
+    {error, snapshot_store_not_configured}.
+
+-spec load_snapshot(t(), es_contract_stream:id(), es_contract_aggregate:revision()) ->
     {ok, es_contract_snapshot:t()}
     | not_found
     | {error, snapshot_store_not_configured | es_contract_snapshot_store:read_error()}.
-load_snapshot({_, undefined}, _, _) ->
-    {error, snapshot_store_not_configured};
-load_snapshot({_, SnapshotModule}, StreamId, MaxRevision) ->
-    SnapshotModule:load_latest(StreamId, MaxRevision).
+load_snapshot(#{snapshot_store := Module}, Stream, MaxRevision) ->
+    Module:load_latest(Stream, MaxRevision);
+load_snapshot(#{}, _, _) ->
+    {error, snapshot_store_not_configured}.

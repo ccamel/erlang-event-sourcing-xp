@@ -322,14 +322,7 @@ unreadable_append_preserves_history_test() ->
         ?assertEqual({ok, Original}, file:read_file(Path)),
         ok = es_store_file:stop(),
         ok = es_store_file:start(),
-        ?assertEqual(
-            {ok, [{0, First}]},
-            es_store_file:fold_all(
-                fun(Event, Position, Acc) -> [{Position, Event} | Acc] end,
-                [],
-                es_contract_range:new(0, infinity)
-            )
-        )
+        ?assertEqual({ok, [{0, First}]}, es_store_file:read_all({0, infinity}, 2))
     end).
 
 snapshot_store_test_() ->
@@ -386,11 +379,9 @@ misplaced_snapshot() ->
 assert_blocked(Path, Reason, Second) ->
     {ok, Original} = file:read_file(Path),
     Failure = {error, {corrupted_event, Reason}},
-    Range = es_contract_range:new(0, infinity),
-    Reject = fun(_, _, _) -> error(partial_replay) end,
     ?assertEqual(Failure, es_store_file:start()),
-    ?assertEqual(Failure, es_store_file:fold(?STREAM, Reject, [], Range)),
-    ?assertEqual(Failure, es_store_file:fold_all(Reject, [], Range)),
+    ?assertEqual(Failure, es_store_file:read_stream(?STREAM, {0, infinity}, 1)),
+    ?assertEqual(Failure, es_store_file:read_all({0, infinity}, 1)),
     ?assertEqual(Failure, es_store_file:head(?STREAM)),
     ?assertEqual(Failure, es_store_file:command_committed(?STREAM, <<1:128>>)),
     ?assertEqual(

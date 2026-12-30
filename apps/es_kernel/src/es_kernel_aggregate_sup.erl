@@ -35,7 +35,7 @@ If a child process crashes, it is not restarted automatically; calling
 when
     AggregateType :: es_contract_aggregate:type(),
     AggId :: es_contract_aggregate:id(),
-    StoreContext :: es_kernel_store:store_context(),
+    StoreContext :: es_kernel_store:t(),
     Opts ::
         #{
             timeout => timeout(),

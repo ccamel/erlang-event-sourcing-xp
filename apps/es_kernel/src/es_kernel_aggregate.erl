@@ -15,35 +15,46 @@
     execute/2
 ]).
 
--define(SEQUENCE_ZERO, 0).
 -define(INACTIVITY_TIMEOUT, 5000).
 
--type aggregate_state() :: es_contract_aggregate:state().
+-record(materialization, {
+    state :: es_contract_aggregate:state(),
+    revision :: es_contract_aggregate:revision()
+}).
+
+-type materialization() :: #materialization{}.
 
 -record(state, {
-    aggregate_type :: es_contract_aggregate:type(),
+    stream :: es_contract_stream:id(),
     domain :: es_contract_domain:descriptor(),
     schema :: es_kernel_event_schema:t(),
-    store :: es_kernel_store:store_context(),
-    aggregate_id :: es_contract_aggregate:id(),
-    state :: aggregate_state(),
-    sequence = ?SEQUENCE_ZERO :: non_neg_integer(),
+    store :: es_kernel_store:t(),
+    materialization :: materialization(),
     timeout = ?INACTIVITY_TIMEOUT :: timeout(),
     now_fun :: fun(() -> non_neg_integer()),
     timer_ref = undefined :: reference() | undefined,
-    snapshot_interval = 0 :: non_neg_integer(),
-    command_ids = #{} :: #{es_contract_command_envelope:id() => true}
+    snapshot_interval = 0 :: non_neg_integer()
 }).
 
+-type rehydration_error() ::
+    {head_failed, es_contract_event_store:read_error()}
+    | {initialization_failed, es_contract_domain:failure()}
+    | {read_failed, es_contract_event_store:read_error()}
+    | {unexpected_stream, es_contract_stream:id(), es_contract_stream:id()}
+    | {unexpected_sequence, es_contract_stream:sequence(), es_contract_stream:sequence()}
+    | {normalization_failed, es_contract_stream:sequence(), es_kernel_event_schema:error()}
+    | {evolution_failed, es_contract_stream:sequence(), es_contract_domain:failure()}
+    | {incomplete_replay, es_contract_aggregate:revision(), es_contract_aggregate:revision()}.
+
 -opaque state() :: #state{}.
--export_type([state/0]).
+-export_type([state/0, rehydration_error/0]).
 
 -doc """
 Starts an aggregate process for a given aggregate type and aggregate ID.
 
 - AggregateType is the conceptual aggregate type (e.g., bank_account).
 - AggId is the aggregate identifier.
-- StoreContext is the `{EventStore, SnapshotStore}` context.
+- StoreContext selects the event store and optional snapshot store.
 - Opts controls inactivity timeout, time source, and snapshot interval.
 
 The aggregate type is resolved to its registered domain implementation in `init/1`.
@@ -51,7 +62,7 @@ The aggregate type is resolved to its registered domain implementation in `init/
 -spec start_link(AggregateType, AggId, StoreContext, Opts) -> gen_server:start_ret() when
     AggregateType :: es_contract_aggregate:type(),
     AggId :: es_contract_aggregate:id(),
-    StoreContext :: es_kernel_store:store_context(),
+    StoreContext :: es_kernel_store:t(),
     Opts ::
         #{
             timeout => timeout(),
@@ -67,7 +78,7 @@ Starts an aggregate process with default options.
 -spec start_link(
     AggregateType :: es_contract_aggregate:type(),
     AggId :: es_contract_aggregate:id(),
-    StoreContext :: es_kernel_store:store_context()
+    StoreContext :: es_kernel_store:t()
 ) ->
     gen_server:start_ret().
 start_link(AggregateType, AggId, StoreContext) ->
@@ -103,7 +114,7 @@ Options control inactivity timeout, time source, and snapshot interval.
 ) -> {ok, state()} | {stop, term()} when
     AggregateType :: es_contract_aggregate:type(),
     AggregateId :: es_contract_aggregate:id(),
-    StoreContext :: es_kernel_store:store_context(),
+    StoreContext :: es_kernel_store:t(),
     Opts :: #{
         timeout => timeout(),
         now_fun => fun(() -> non_neg_integer()),
@@ -113,72 +124,124 @@ init({Type, Id, Store, Opts}) ->
     maybe
         {ok, Domain} ?= es_kernel_registry:domain(Type),
         {ok, Schema} = es_kernel_registry:event_schema(Type),
-        {ok, Initial} ?= initial_state(Domain),
         ok = es_kernel_store:monitor_journal(Store),
-        Timeout = maps:get(timeout, Opts, ?INACTIVITY_TIMEOUT),
-        State = replay(#state{
-            aggregate_type = Type,
-            domain = Domain,
-            schema = Schema,
-            store = Store,
-            aggregate_id = Id,
-            state = Initial,
-            timeout = Timeout,
-            now_fun = maps:get(now_fun, Opts, fun() -> erlang:system_time(millisecond) end),
-            snapshot_interval = maps:get(snapshot_interval, Opts, 0)
-        }),
-        logger:info("Rehydrated aggregate ~p at sequence ~p", [{Type, Id}, State#state.sequence]),
-        {ok, State#state{timer_ref = install_passivation(Timeout, undefined)}}
+        Stream = {Type, Id},
+        case rehydrate(Store, Stream, Domain, Schema) of
+            {ok, Materialization} ->
+                Timeout = maps:get(timeout, Opts, ?INACTIVITY_TIMEOUT),
+                {ok, #state{
+                    stream = Stream,
+                    domain = Domain,
+                    schema = Schema,
+                    store = Store,
+                    materialization = Materialization,
+                    timeout = Timeout,
+                    timer_ref = install_passivation(Timeout, undefined),
+                    now_fun = maps:get(now_fun, Opts, fun() -> erlang:system_time(millisecond) end),
+                    snapshot_interval = maps:get(snapshot_interval, Opts, 0)
+                }};
+            {error, Failure} ->
+                {stop, {rehydration_failed, Failure}}
+        end
     else
         {error, Reason} -> {stop, Reason}
     end.
 
-%% Rehydration replays the whole stream. Reading a snapshot needs a trustworthy
-%% revision bound, which the event store does not provide.
--spec initial_state(es_contract_domain:descriptor()) ->
-    {ok, aggregate_state()} | {error, {runtime_failure, es_contract_domain:failure()}}.
+-spec rehydrate(
+    es_kernel_store:t(),
+    es_contract_stream:id(),
+    es_contract_domain:descriptor(),
+    es_kernel_event_schema:t()
+) ->
+    {ok, materialization()} | {error, rehydration_error()}.
+rehydrate(Store, Stream, Domain, Schema) ->
+    maybe
+        {ok, Head} ?= replay_head(Store, Stream),
+        {ok, Origin} ?= origin(Store, Stream, Head, Domain),
+        replay(Store, Stream, Domain, Schema, Origin, Head)
+    end.
+
+replay_head(Store, Stream) ->
+    case es_kernel_store:head(Store, Stream) of
+        {ok, _} = Result -> Result;
+        {error, Reason} -> {error, {head_failed, Reason}}
+    end.
+
+origin(Store, Stream, Head, Domain) ->
+    case es_kernel_store:load_snapshot(Store, Stream, Head) of
+        {ok, Snapshot} ->
+            restore(Snapshot, Stream, Head, Domain);
+        not_found ->
+            initial_state(Domain);
+        {error, snapshot_store_not_configured} ->
+            initial_state(Domain);
+        {error, Reason} ->
+            logger:warning("Snapshot read failed for ~p: ~p", [Stream, Reason]),
+            initial_state(Domain)
+    end.
+
+restore(Snapshot, Stream, Head, Domain) ->
+    maybe
+        ok ?= es_contract_snapshot:validate(Snapshot),
+        #{
+            headers := #{stream_id := Stream, revision := K, snapshot_version := Version},
+            data := State
+        } ?= Snapshot,
+        true ?= K =< Head,
+        {ok, Version} ?= es_kernel_domain:snapshot_version(Domain),
+        {ok, #materialization{state = State, revision = K}}
+    else
+        {error, Reason} ->
+            logger:warning("Unusable snapshot for ~p: ~p", [Stream, Reason]),
+            initial_state(Domain);
+        _ ->
+            initial_state(Domain)
+    end.
+
 initial_state(Domain) ->
     case es_kernel_domain:init(Domain) of
-        {ok, Initial} -> {ok, Initial};
-        {error, Failure} -> {error, {runtime_failure, Failure}}
+        {ok, Initial} -> {ok, #materialization{state = Initial, revision = 0}};
+        {error, Failure} -> {error, {initialization_failed, Failure}}
     end.
 
-%% Apply the events committed after the current sequence.
--spec replay(state()) -> state().
-replay(
-    #state{
-        domain = Domain,
-        schema = Schema,
-        store = Store,
-        aggregate_type = Type,
-        aggregate_id = Id,
-        state = DomainState,
-        sequence = Sequence,
-        command_ids = CommandIds
-    } = State
-) ->
-    Fold = fun(#{headers := #{command_id := CommandId}, data := Event}, Seq, {Acc, _, Seen}) ->
-        case es_kernel_event_schema:normalize(Schema, Event) of
-            {ok, Current} -> {evolve(Domain, Current, Acc), Seq, Seen#{CommandId => true}};
-            {error, Cause} -> error({normalization_failed, {Type, Id}, Seq, Cause})
-        end
+replay(Store, Stream, Domain, Schema, Origin, Head) ->
+    Range = es_contract_range:new(Origin#materialization.revision + 1, Head + 1),
+    Fold = fun(Envelope, Candidate) ->
+        replay_event(Envelope, Stream, Domain, Schema, Candidate)
     end,
-    case
-        es_kernel_store:fold(
-            Store,
-            {Type, Id},
-            Fold,
-            {DomainState, Sequence, CommandIds},
-            es_contract_range:new(Sequence + 1, infinity)
-        )
-    of
-        {ok, {NewState, NewSequence, NewIds}} ->
-            State#state{state = NewState, sequence = NewSequence, command_ids = NewIds};
-        {error, Reason} ->
-            erlang:error(Reason)
+    case es_kernel_store:fold(Store, Stream, Range, Fold, Origin) of
+        {ok, #materialization{revision = Head}} = Complete -> Complete;
+        {ok, #materialization{revision = Applied}} -> {error, {incomplete_replay, Head, Applied}};
+        {error, {consumer_failed, Reason}} -> {error, Reason};
+        {error, {read_failed, _}} = Error -> Error
     end.
 
-%% Never install a partial replay or continue from stale state after a committed append.
+replay_event(
+    #{headers := #{stream_id := Actual, sequence := Sequence}, data := Event},
+    Stream,
+    Domain,
+    Schema,
+    #materialization{state = State, revision = Revision}
+) ->
+    case Actual of
+        Stream when Sequence =:= Revision + 1 ->
+            case es_kernel_event_schema:normalize(Schema, Event) of
+                {ok, Current} -> replay_evolve(Domain, Current, State, Sequence);
+                {error, Reason} -> {error, {normalization_failed, Sequence, Reason}}
+            end;
+        Stream ->
+            {error, {unexpected_sequence, Revision + 1, Sequence}};
+        _ ->
+            {error, {unexpected_stream, Stream, Actual}}
+    end.
+
+replay_evolve(Domain, Event, State, Sequence) ->
+    case es_kernel_domain:apply_event(Domain, Event, State) of
+        {ok, Next} -> {cont, #materialization{state = Next, revision = Sequence}};
+        {error, Failure} -> {error, {evolution_failed, Sequence, Failure}}
+    end.
+
+%% Never continue from stale state after a committed append.
 evolve(Domain, Event, State) ->
     case es_kernel_domain:apply_event(Domain, Event, State) of
         {ok, NewState} -> NewState;
@@ -222,10 +285,10 @@ terminate(_Reason, _State) ->
 
 handle_info({journal_down, _, process, _, _}, State) ->
     {stop, normal, State};
-handle_info(
-    passivate, #state{aggregate_type = Type, aggregate_id = Id, sequence = Sequence} = State
-) ->
-    logger:info("Passivating aggregate ~p at sequence ~p", [{Type, Id}, Sequence]),
+handle_info(passivate, #state{stream = Stream, materialization = Current} = State) ->
+    logger:info("Passivating aggregate ~p at revision ~p", [
+        Stream, Current#materialization.revision
+    ]),
     {stop, normal, State};
 handle_info(_Info, State) ->
     {noreply, State}.
@@ -254,45 +317,51 @@ install_passivation(Timeout, TimerRef) ->
     erlang:send_after(Timeout, self(), passivate).
 
 -type command_result() ::
-    {ok | {error, term()}, state()} | {stop, {runtime_failure | outcome_unknown, term()}}.
+    {ok | {error, term()}, state()}
+    | {stop, {
+        runtime_failure | outcome_unknown | rehydration_failed | command_lookup_failed, term()
+    }}.
 
 -spec dispatch_command(es_contract_command_envelope:t(), state()) -> command_result().
 dispatch_command(Envelope, State) ->
     Timer = install_passivation(State#state.timeout, State#state.timer_ref),
     case process_command(Envelope, State#state{timer_ref = Timer}) of
         {{error, Reason}, _} = Rejected ->
-            StreamId = {State#state.aggregate_type, State#state.aggregate_id},
-            logger:info("Command failed for aggregate ~p: ~p", [StreamId, Reason]),
+            logger:info("Command failed for aggregate ~p: ~p", [State#state.stream, Reason]),
             Rejected;
         Succeeded ->
             Succeeded
     end.
 
 -spec process_command(es_contract_command_envelope:t(), state()) -> command_result().
+process_command(#{headers := #{aggregate := Target}}, #state{stream = Stream} = State) when
+    Target =/= Stream
+->
+    {{error, {aggregate_identity_mismatch, Stream, Target}}, State};
 process_command(
-    #{headers := #{aggregate := Target, id := CommandId} = Headers} = Envelope,
-    #state{aggregate_type = Type, aggregate_id = Id, command_ids = Ids, sequence = Revision} = State
+    #{headers := #{id := CommandId} = Headers} = Envelope,
+    #state{store = Store, stream = Stream, materialization = Current} = State
 ) ->
-    case Headers of
-        _ when Target =/= {Type, Id} ->
-            {{error, {aggregate_identity_mismatch, {Type, Id}, Target}}, State};
-        _ when is_map_key(CommandId, Ids) ->
+    Revision = Current#materialization.revision,
+    case es_kernel_store:command_committed(Store, Stream, CommandId) of
+        {ok, true} ->
             {ok, State};
-        #{expected_revision := Expected} when Expected =/= Revision ->
-            check_rejected_command(
-                CommandId, {error, {precondition_failed, Expected, Revision}}, State
-            );
-        _ ->
-            decide(Envelope, CommandId, State)
+        {ok, false} ->
+            case Headers of
+                #{expected_revision := Expected} when Expected =/= Revision ->
+                    {{error, {precondition_failed, Expected, Revision}}, State};
+                _ ->
+                    decide(Envelope, State)
+            end;
+        {error, {corrupted_event, _} = Reason} ->
+            {stop, {command_lookup_failed, Reason}};
+        {error, Reason} ->
+            {{error, {command_lookup_failed, Reason}}, State}
     end.
 
--spec decide(es_contract_command_envelope:t(), es_contract_command_envelope:id(), state()) ->
-    command_result().
-decide(
-    #{data := Command} = Envelope,
-    CommandId,
-    #state{domain = Domain, state = DomainState, command_ids = Seen} = State
-) ->
+-spec decide(es_contract_command_envelope:t(), state()) -> command_result().
+decide(#{data := Command} = Envelope, #state{domain = Domain, materialization = Current} = State) ->
+    DomainState = Current#materialization.state,
     case es_kernel_domain:handle_command(Domain, Command, DomainState) of
         {ok, {accepted, []}} ->
             {ok, State};
@@ -305,52 +374,45 @@ decide(
                         Events
                     ),
                     NewState = State#state{
-                        state = NewDomainState,
-                        sequence = NewSequence,
-                        command_ids = Seen#{CommandId => true}
+                        materialization = #materialization{
+                            state = NewDomainState, revision = NewSequence
+                        }
                     },
                     maybe_save_snapshot(NewState),
                     {ok, NewState};
                 {error, {outcome_unknown, _} = Uncertain} ->
                     {stop, Uncertain};
                 {error, command_already_committed} ->
-                    {ok, replay(State)};
-                {error, {Tag, Expected, Actual}} when
-                    Tag =:= wrong_expected_sequence; Tag =:= wrong_expected_revision
-                ->
-                    Refreshed = replay(State),
-                    case is_map_key(CommandId, Refreshed#state.command_ids) of
-                        true -> {ok, Refreshed};
-                        false -> {{error, {wrong_expected_sequence, Expected, Actual}}, Refreshed}
-                    end;
+                    catch_up(ok, State);
+                {error, {wrong_expected_revision, Expected, Actual}} ->
+                    catch_up({error, {wrong_expected_sequence, Expected, Actual}}, State);
                 {error, _} = Error ->
                     {Error, State}
             end;
         {ok, {rejected, Reason}} ->
-            check_rejected_command(CommandId, {error, Reason}, State);
+            {{error, Reason}, State};
         {error, Failure} ->
             %% A runtime may have lost isolation. Never reuse its prior state.
             {stop, {runtime_failure, Failure}}
     end.
 
--spec check_rejected_command(es_contract_command_envelope:id(), {error, term()}, state()) ->
-    {ok | {error, term()}, state()}.
-check_rejected_command(
-    CommandId,
-    Rejection,
-    #state{store = Store, aggregate_type = Type, aggregate_id = Id, sequence = Sequence} = State
+%% A competing append invalidates this materialization. Refresh without deciding again.
+catch_up(
+    Result,
+    #state{
+        store = Store,
+        stream = Stream,
+        domain = Domain,
+        schema = Schema,
+        materialization = Current
+    } = State
 ) ->
-    %% A stale aggregate can reject a command that another writer already committed.
-    Find = fun(#{headers := #{command_id := Seen}}, _, Found) ->
-        Found orelse Seen =:= CommandId
-    end,
-    From = Sequence + 1,
-    case
-        es_kernel_store:fold(Store, {Type, Id}, Find, false, es_contract_range:new(From, infinity))
-    of
-        {ok, true} -> {ok, replay(State)};
-        {ok, false} -> {Rejection, State};
-        {error, _} = Error -> {Error, State}
+    maybe
+        {ok, Head} ?= replay_head(Store, Stream),
+        {ok, Next} ?= replay(Store, Stream, Domain, Schema, Current, Head),
+        {Result, State#state{materialization = Next}}
+    else
+        {error, Reason} -> {stop, {rehydration_failed, Reason}}
     end.
 
 -spec persist_events([es_contract_event:t()], es_contract_command_envelope:t(), state()) ->
@@ -358,8 +420,9 @@ check_rejected_command(
 persist_events(
     Events,
     #{headers := #{aggregate := StreamId}} = Envelope,
-    #state{schema = Schema, store = Store, sequence = Revision, now_fun = NowFun}
+    #state{schema = Schema, store = Store, materialization = Current, now_fun = NowFun}
 ) ->
+    Revision = Current#materialization.revision,
     case validate_emissions(Schema, Events) of
         ok ->
             RecordedAt = NowFun(),
@@ -392,8 +455,12 @@ a snapshot version. A failure never affects the committed events.
 """.
 -spec maybe_save_snapshot(State) -> ok when State :: state().
 maybe_save_snapshot(
-    #state{snapshot_interval = Interval, sequence = Sequence, store = Store, domain = Domain} =
-        State
+    #state{
+        snapshot_interval = Interval,
+        materialization = #materialization{revision = Sequence},
+        store = Store,
+        domain = Domain
+    } = State
 ) when Interval > 0, Sequence rem Interval =:= 0 ->
     case es_kernel_store:has_snapshot_store(Store) of
         true -> save_snapshot(es_kernel_domain:snapshot_version(Domain), State);
@@ -409,15 +476,12 @@ save_snapshot(undefined, _) ->
 save_snapshot(
     {ok, Version},
     #state{
-        sequence = Sequence,
+        materialization = #materialization{state = DomainState, revision = Sequence},
         store = Store,
-        aggregate_type = Type,
-        aggregate_id = Id,
-        state = DomainState,
+        stream = StreamId,
         now_fun = NowFun
     }
 ) ->
-    StreamId = {Type, Id},
     logger:info("Saving snapshot for ~p at sequence ~p", [StreamId, Sequence]),
     Snapshot = es_contract_snapshot:new(StreamId, Sequence, Version, NowFun(), DomainState),
     case es_kernel_store:store_snapshot(Store, Snapshot) of
@@ -429,8 +493,10 @@ save_snapshot(
             )
     end;
 save_snapshot(
-    {error, Failure}, #state{aggregate_type = Type, aggregate_id = Id, sequence = Sequence}
+    {error, Failure}, #state{stream = Stream, materialization = Current}
 ) ->
     logger:warning(
-        "No snapshot version for ~p at seq ~p: ~p", [{Type, Id}, Sequence, Failure]
+        "No snapshot version for ~p at seq ~p: ~p", [
+            Stream, Current#materialization.revision, Failure
+        ]
     ).

@@ -5,7 +5,7 @@ Pedagogical file-based implementation of the event and snapshot store.
 The canonical `event_log.dat` holds one `{Position, Envelope}` Erlang term
 per line. Use stable values that round-trip through UTF-8 term text, not
 process-local identifiers or executable state. Appends verify the replacement
-before publishing it. Both folds return the original versioned envelopes.
+before publishing it. Both views return the original versioned envelopes.
 A legacy split log or an incompatible record blocks opening, reading and
 appending; conversion, if needed, is an offline operation.
 
@@ -29,8 +29,6 @@ digest of the exact stream ID, replaced atomically and verified like the log.
 -export([
     start/0,
     stop/0,
-    fold/4,
-    fold_all/3,
     append/3,
     command_committed/2,
     head/1,
@@ -134,7 +132,8 @@ handle_event(info, {'DOWN', Grant, process, Pid, _}, {granted, Pid, Grant}, Log)
 handle_event(info, _, _, _) ->
     keep_state_and_data.
 
--spec append(stream_id(), revision(), [event()]) -> {ok, revision()} | {error, term()}.
+-spec append(stream_id(), revision(), [event()]) ->
+    {ok, revision()} | {error, es_contract_event_store:append_error()}.
 append(Stream, Revision, Batch) ->
     maybe
         {ok, Owner, Grant} ?= call(?MODULE, acquire, storage_failure),
@@ -164,31 +163,32 @@ check_key(Stream) ->
     end.
 
 -spec command_committed(stream_id(), es_contract_command_envelope:id()) ->
-    {ok, boolean()} | {error, term()}.
+    {ok, boolean()} | {error, es_contract_event_store:read_error()}.
 command_committed(Stream, Id) ->
     maybe
         ok ?= check_key(Stream),
         read({committed, Stream, Id})
     end.
 
--spec head(stream_id()) -> {ok, revision()} | {error, term()}.
+-spec head(stream_id()) -> {ok, revision()} | {error, es_contract_event_store:read_error()}.
 head(Stream) ->
     maybe
         ok ?= check_key(Stream),
         read({head, Stream})
     end.
 
--spec global_head() -> {ok, position() | empty} | {error, term()}.
+-spec global_head() -> {ok, position() | empty} | {error, es_contract_event_store:read_error()}.
 global_head() ->
     read(global_head).
 
 -spec read_stream(stream_id(), es_contract_range:range(), pos_integer()) ->
-    {ok, [event()]} | {error, term()}.
+    {ok, [event()]} | {error, es_contract_event_store:read_error()}.
 read_stream(Stream, Range, Limit) ->
     page({stream, Stream}, Range, Limit).
 
 -spec read_all(es_contract_range:range(), pos_integer()) ->
-    {ok, [{position(), event()}]} | {error, term()}.
+    {ok, [es_contract_event_store:positioned_event()]}
+    | {error, es_contract_event_store:read_error()}.
 read_all(Range, Limit) ->
     page(global, Range, Limit).
 
@@ -209,28 +209,6 @@ scan({stream, Stream} = Scope, Range, Limit) ->
         ok ?= check_key(Stream),
         read({page, Scope, Range, Limit})
     end.
-
--spec fold(
-    stream_id(), fun((event(), sequence(), term()) -> term()), term(), es_contract_range:range()
-) ->
-    {ok, term()} | {error, term()}.
-fold(Stream, Fun, Acc, Range) ->
-    reduce(scan({stream, Stream}, Range, infinity), Fun, Acc).
-
--spec fold_all(fun((event(), position(), term()) -> term()), term(), es_contract_range:range()) ->
-    {ok, term()} | {error, term()}.
-fold_all(Fun, Acc, Range) ->
-    reduce(scan(global, Range, infinity), Fun, Acc).
-
-%% Run consumer code in the caller, outside the exclusive slot.
-reduce({ok, Rows}, Fun, Acc) ->
-    Step = fun
-        ({Position, Event}, A) -> Fun(Event, Position, A);
-        (#{headers := #{sequence := Seq}} = Event, A) -> Fun(Event, Seq, A)
-    end,
-    {ok, lists:foldl(Step, Acc, Rows)};
-reduce({error, _} = Error, _, _) ->
-    Error.
 
 -spec store(snapshot()) -> ok | {error, es_contract_snapshot_store:store_error()}.
 store(Snapshot) ->

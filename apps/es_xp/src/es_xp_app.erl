@@ -10,8 +10,7 @@
 -export([start/2, stop/1]).
 
 start(_StartType, _StartArgs) ->
-    {EventStore, SnapshotStore} = es_kernel_app:get_store_context(),
-    Stores = [Store || Store <- [EventStore, SnapshotStore], Store =/= undefined],
+    Stores = lists:usort(maps:values(es_kernel_app:get_store_context())),
     {ok, _} = application:ensure_all_started(Stores),
     ok = es_kernel_registry:register(
         bank_account, #{domain => #{runtime => erlang, module => bank_account_aggregate}}

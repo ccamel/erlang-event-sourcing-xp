@@ -2,7 +2,7 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
--define(STORE, {es_store_ets, es_store_ets}).
+-define(STORE, es_kernel_store:new(es_store_ets)).
 -define(STREAM, {?MODULE, <<"file-checkpoint-account">>}).
 
 suite_test_() ->

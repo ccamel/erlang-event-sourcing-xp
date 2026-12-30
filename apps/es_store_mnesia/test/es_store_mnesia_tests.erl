@@ -261,10 +261,9 @@ exact_stream_keys() ->
     ),
     ok = es_store_mnesia:stop(),
     ok = es_store_mnesia:start(),
-    Range = es_contract_range:new(0, infinity),
     lists:foreach(
         fun({Stream, Event}) ->
-            ?assertEqual({ok, [Event]}, es_store_mnesia:fold(Stream, fun collect/3, [], Range))
+            ?assertEqual({ok, [Event]}, es_store_mnesia:read_stream(Stream, {0, infinity}, 2))
         end,
         Events
     ).
@@ -315,11 +314,10 @@ reject_corrupted_event() ->
     Stream = {user, <<"corrupt">>},
     {ok, 1} = es_store_mnesia:append(Stream, 0, [event(Stream)]),
     {_, Key, _} = Corrupt = corrupt(Stream, 1),
-    Range = es_contract_range:new(0, infinity),
     ?assertMatch(
-        {error, {corrupted_event, _}}, es_store_mnesia:fold(Stream, fun collect/3, [], Range)
+        {error, {corrupted_event, _}}, es_store_mnesia:read_stream(Stream, {0, infinity}, 1)
     ),
-    ?assertMatch({error, {corrupted_event, _}}, es_store_mnesia:fold_all(fun collect/3, [], Range)),
+    ?assertMatch({error, {corrupted_event, _}}, es_store_mnesia:read_all({0, infinity}, 1)),
     ?assertMatch(
         {error, {storage_failure, {corrupted_event, _}}}, es_store_mnesia:append(Stream, 1, [])
     ),
@@ -331,6 +329,3 @@ event(Stream) ->
 event(Stream, Seq) ->
     Command = es_contract_command_envelope:new(Stream, es_contract_command:new(test, 1, #{})),
     es_contract_event_envelope:new(Command, Seq, 0, es_contract_event:new(created, 2, #{})).
-
-collect(Event, _, Acc) ->
-    [Event | Acc].

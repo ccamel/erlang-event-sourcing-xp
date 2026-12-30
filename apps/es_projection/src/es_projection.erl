@@ -11,6 +11,11 @@ polling remains the recovery path for missed notifications and direct backend
 writes. A continuous consumer requires a checkpoint store configured in its
 options or the `es_projection` application environment.
 
+Each run or catch-up scans only through the global head observed at its start.
+Later appends are left for the next scan. A failed head lookup returns
+`{error, {head_failed, Reason}}` and a failed page read returns
+`{error, {read_failed, Reason}}`. Either failure stops a continuous runner.
+
 Both modes filter stored envelopes before resolving their stream's schema.
 Selected events are delivered with current `data`, original headers, metadata
 and global position. If schema lookup or normalization fails, `run_once/3`
@@ -43,7 +48,7 @@ Continuous consumers stop with the same reason without checkpointing the event.
 -define(PG_RETRY_INTERVAL, 100).
 
 -record(state, {
-    store_context :: es_kernel_store:store_context(),
+    store_context :: es_kernel_store:t(),
     projection_module :: module(),
     projection_name :: atom(),
     checkpoint_store :: module(),
@@ -58,9 +63,12 @@ Continuous consumers stop with the same reason without checkpointing the event.
 -export_type([options/0, state/0]).
 
 -type checkpoint() :: none | {module(), atom()}.
--type fold_result(Position) ::
-    {ok, es_contract_projection:projection_state(), Position} | {error, term()}.
--type fold_result() :: fold_result(es_contract_event_store:position() | undefined).
+-type progress() ::
+    {es_contract_projection:projection_state(), es_contract_event_store:position() | undefined}.
+-type step() :: {cont, progress()} | {error, term()}.
+-type fold_result() ::
+    {ok, es_contract_projection:projection_state(), es_contract_event_store:position() | undefined}
+    | {error, term()}.
 
 -type options() :: #{
     checkpoint_store => module(),
@@ -78,7 +86,7 @@ persists a checkpoint.
 -spec run_once(StoreContext, ProjectionModule, Options) ->
     {ok, ProjectionState, LastPosition} | {error, Reason}
 when
-    StoreContext :: es_kernel_store:store_context(),
+    StoreContext :: es_kernel_store:t(),
     ProjectionModule :: module(),
     Options :: options(),
     ProjectionState :: es_contract_projection:projection_state(),
@@ -87,9 +95,7 @@ when
 run_once(StoreContext, ProjectionModule, Options) ->
     ProjectionState = ProjectionModule:init(),
     StartPosition = maps:get(start_position, Options, ?DEFAULT_START_POSITION),
-    fold_events(
-        StoreContext, ProjectionModule, StartPosition, {ok, ProjectionState, undefined}, none
-    ).
+    fold_events(StoreContext, ProjectionModule, StartPosition, {ProjectionState, undefined}, none).
 
 -doc """
 Starts a managed, persistent projection runner.
@@ -100,7 +106,7 @@ the `es_projection` application environment. Otherwise this returns
 `{error, checkpoint_store_not_configured}`.
 """.
 -spec start(StoreContext, ProjectionModule, Options) -> {ok, pid()} | {error, Reason} when
-    StoreContext :: es_kernel_store:store_context(),
+    StoreContext :: es_kernel_store:t(),
     ProjectionModule :: module(),
     Options :: options(),
     Reason :: term().
@@ -124,7 +130,7 @@ application environment. Otherwise this returns
 `{error, checkpoint_store_not_configured}`.
 """.
 -spec start_link(StoreContext, ProjectionModule, Options) -> gen_server:start_ret() when
-    StoreContext :: es_kernel_store:store_context(),
+    StoreContext :: es_kernel_store:t(),
     ProjectionModule :: module(),
     Options :: options().
 start_link(StoreContext, ProjectionModule, Options) ->
@@ -162,7 +168,7 @@ stop(ServerRef) ->
 -spec init({StoreContext, ProjectionModule, Options}) ->
     {ok, state()} | {stop, Reason}
 when
-    StoreContext :: es_kernel_store:store_context(),
+    StoreContext :: es_kernel_store:t(),
     ProjectionModule :: module(),
     Options :: options(),
     Reason :: term().
@@ -263,7 +269,7 @@ terminate(_Reason, _State) ->
 code_change(_OldVsn, State, _Extra) ->
     {ok, State}.
 
--spec init_runtime(es_kernel_store:store_context(), module(), options()) ->
+-spec init_runtime(es_kernel_store:t(), module(), options()) ->
     {ok, state()} | {error, term()}.
 init_runtime(StoreContext, ProjectionModule, Options) ->
     case configured_checkpoint_store(Options) of
@@ -360,34 +366,39 @@ catch_up(State) ->
         State#state.store_context,
         State#state.projection_module,
         State#state.next_position,
-        {ok, State#state.projection_state, State#state.last_position},
+        {State#state.projection_state, State#state.last_position},
         {State#state.checkpoint_store, State#state.projection_name}
     ).
 
 -spec fold_events(
-    es_kernel_store:store_context(),
+    es_kernel_store:t(),
     module(),
     es_contract_event_store:position(),
-    {ok, es_contract_projection:projection_state(), es_contract_event_store:position() | undefined},
+    progress(),
     checkpoint()
 ) -> fold_result().
-fold_events(StoreContext, ProjectionModule, StartPosition, Acc0, Checkpoint) ->
-    Range = es_contract_range:new(StartPosition, infinity),
-    HasFilter = erlang:function_exported(ProjectionModule, event_filter, 1),
-    FoldFun = fun
-        (_Envelope, _Position, {error, _} = Error) ->
-            Error;
-        (Envelope, Position, {ok, ProjectionState, _}) ->
-            case not HasFilter orelse ProjectionModule:event_filter(Envelope) of
-                true ->
-                    deliver(ProjectionModule, Envelope, Position, ProjectionState, Checkpoint);
-                false ->
-                    checkpoint(Position, ProjectionState, Checkpoint)
+fold_events(StoreContext, ProjectionModule, StartPosition, {State, Last} = Acc0, Checkpoint) ->
+    case es_kernel_store:global_head(StoreContext) of
+        {error, Reason} ->
+            {error, {head_failed, Reason}};
+        {ok, Head} when Head =:= empty; Head < StartPosition ->
+            {ok, State, Last};
+        {ok, Head} ->
+            Range = es_contract_range:new(StartPosition, Head + 1),
+            HasFilter = erlang:function_exported(ProjectionModule, event_filter, 1),
+            FoldFun = fun({Position, Envelope}, {ProjectionState, _}) ->
+                case not HasFilter orelse ProjectionModule:event_filter(Envelope) of
+                    true ->
+                        deliver(ProjectionModule, Envelope, Position, ProjectionState, Checkpoint);
+                    false ->
+                        checkpoint(Position, ProjectionState, Checkpoint)
+                end
+            end,
+            case es_kernel_store:fold_all(StoreContext, Range, FoldFun, Acc0) of
+                {ok, {NewState, NewLast}} -> {ok, NewState, NewLast};
+                {error, {consumer_failed, Reason}} -> {error, Reason};
+                {error, {read_failed, _}} = Error -> Error
             end
-    end,
-    case es_kernel_store:fold_all(StoreContext, FoldFun, Acc0, Range) of
-        {ok, Result} -> Result;
-        {error, _} = Error -> Error
     end.
 
 -spec deliver(
@@ -396,7 +407,7 @@ fold_events(StoreContext, ProjectionModule, StartPosition, Acc0, Checkpoint) ->
     es_contract_event_store:position(),
     es_contract_projection:projection_state(),
     checkpoint()
-) -> fold_result(es_contract_event_store:position()).
+) -> step().
 deliver(ProjectionModule, Envelope, Position, ProjectionState, Checkpoint) ->
     #{headers := #{stream_id := {Type, _} = StreamId, sequence := Sequence}, data := Event} =
         Envelope,
@@ -418,13 +429,13 @@ deliver(ProjectionModule, Envelope, Position, ProjectionState, Checkpoint) ->
     es_contract_event_store:position(),
     es_contract_projection:projection_state(),
     checkpoint()
-) -> fold_result(es_contract_event_store:position()).
+) -> step().
 checkpoint(Position, ProjectionState, none) ->
-    {ok, ProjectionState, Position};
+    {cont, {ProjectionState, Position}};
 checkpoint(Position, ProjectionState, {CheckpointStore, ProjectionName}) ->
     case CheckpointStore:store_checkpoint(ProjectionName, Position) of
         ok ->
-            {ok, ProjectionState, Position};
+            {cont, {ProjectionState, Position}};
         {error, Reason} ->
             {error, {checkpoint_failed, Position, Reason}}
     end.

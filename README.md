@@ -35,7 +35,7 @@ This project is an ongoing exploration of that convergence. A playground for arc
 - **Aggregate Manager** — a singleton router that spins up aggregates on demand via the dynamic supervisor, rehydrates them from persisted events, monitors them, and passivates idle instances.
 - **Event Store** — a behaviour-driven abstraction with ETS, file, Mnesia, and PostgreSQL backends; per-stream replay for aggregates; and global-position replay for read-side projections.
 - **Domain runtimes** — native Erlang domains or external runtime modules implementing `es_contract_domain`; the optional `es_runtime_wasm` application executes sandboxed QuickJS/WebAssembly domains.
-- **Snapshots** — optional, versioned checkpoints of committed state. They are saved but not yet read: rehydration replays the whole stream.
+- **Snapshots** — optional, versioned checkpoints of committed state. Recovery replays only the events after a compatible checkpoint.
 - **Passivation** — idle aggregates are shut down cleanly and will rehydrate from the store on the next command.
 
 ## Let's play
@@ -103,7 +103,7 @@ This project is structured around the core principles of Event Sourcing:
 
 - All changes are represented as immutable events.
 - Aggregates handle commands and apply events to evolve their state.
-- State is rehydrated by replaying historical events. Possible optimizations include snapshots and caching.
+- State is rehydrated from a compatible snapshot and the remaining events, or from the full stream.
 
 ### Kernel application & supervision
 
@@ -147,66 +147,41 @@ with an explicit mapping for all required fields. Old flat events and split
 File logs are rejected, never migrated on startup. Do not reuse a PostgreSQL
 volume containing the previous schema. Roll back code and matching data together.
 
-**Required Callbacks:**
+**Required callbacks:** `append/3`, `command_committed/2`, `head/1`,
+`global_head/0`, `read_stream/3` and `read_all/2`. Backends return pages of
+data, not folds. Construct the kernel context with `es_kernel_store:new(EventStore)`
+or `es_kernel_store:new(EventStore, SnapshotStore)` instead of a tuple.
 
 ```erlang
-% Atomically compares the stream version and appends a contiguous batch
--callback append(StreamId, ExpectedSequence, Events) ->
-    {ok, NewSequence} | {error, Reason}
-    when StreamId :: es_contract_stream:id(),
-         ExpectedSequence :: es_contract_aggregate:revision(),
-         Events :: [es_contract_event_envelope:t()],
-         NewSequence :: es_contract_aggregate:revision(),
-         Reason :: term().
-
-% Replays events for one stream in sequence order
--callback fold(StreamId, FoldFun, Acc0, Range) ->
-    {ok, Acc1} | {error, Reason}
-    when StreamId :: es_contract_stream:id(),
-         FoldFun :: fun(
-             (Event :: es_contract_event_envelope:t(),
-              Sequence :: es_contract_event:sequence(),
-              AccIn) -> AccOut
-         ),
-         Acc0 :: term(),
-         Range :: es_contract_range:range(),
-         Acc1 :: term(),
-         AccIn :: term(),
-         AccOut :: term(),
-         Reason :: term().
-
-% Replays all events across streams in global position order
--callback fold_all(FoldFun, Acc0, Range) ->
-    {ok, Acc1} | {error, Reason}
-    when FoldFun :: fun(
-             (Event :: es_contract_event_envelope:t(),
-              Position :: es_contract_event_store:position(),
-              AccIn) -> AccOut
-         ),
-         Acc0 :: term(),
-         Range :: es_contract_range:range(),
-         Acc1 :: term(),
-         AccIn :: term(),
-         AccOut :: term(),
-         Reason :: term().
+Store = es_kernel_store:new(es_store_ets),
+{ok, Head} = es_kernel_store:head(Store, StreamId),
+Collect = fun(#{data := Event}, Acc) -> {cont, [Event | Acc]} end,
+{ok, NewestFirst} = es_kernel_store:fold(Store, StreamId, {1, Head + 1}, Collect, []).
 ```
 
-`fold/4` is the aggregate replay primitive: it reads one stream using stream-local sequence ranges. `fold_all/3` is the read-side primitive: it reads the global event log using position ranges. The kernel wrapper also exposes `es_kernel_store:fold_all/4` when callers need to provide an explicit accumulator.
+A page read accepts `infinity` as its exclusive upper bound. A fold requires a
+finite range within a published prefix. Capture the head once before scanning;
+the fold never refreshes it. For `es_kernel_store:fold_all(Store, Range, Fun, Acc)`,
+use `{0, Position + 1}` from `global_head(Store)` or `{0, 0}` for `empty`.
+The reducer receives `{Position, Envelope}` instead of a stream envelope.
+Positions can have gaps.
 
-Use `es_kernel_store:append(StoreContext, StreamId, ExpectedSequence, Events)`
-for explicit writes. Every backend atomically compares the current stream sequence
-with `ExpectedSequence`, including for empty batches. On mismatch ETS and
-PostgreSQL return `{error, {wrong_expected_revision, Expected, Actual}}`; the other stores use
-`wrong_expected_sequence`. Neither publishes any part of the batch.
-Successful appends return `{ok, Expected + length(Events)}`.
-Malformed/noncontiguous batches are rejected; there is no unconditional append.
+Reducers run in the caller. Return `{cont, Acc}` to continue, `{halt, Acc}`
+to finish with `{ok, Acc}`, or `{error, Reason}` to stop with
+`{error, {consumer_failed, Reason}}`. Page errors return
+`{error, {read_failed, Reason}}`. Exceptions propagate without retry.
 
-Aggregates always append against their last applied sequence, independently
-of caller preconditions. On a conflict, the aggregate catches up with committed
-events. If they contain the submitted command ID, it returns `ok`; otherwise, it
-returns the conflict without retrying the command. Other append errors are
-returned without applying events. The example HTTP API maps version conflicts
-to `409` with `expected` and `actual` fields.
+`es_kernel_store:append(Store, StreamId, ExpectedRevision, Events)` delegates
+the atomic append. All backends validate the batch, reject a committed command
+ID before comparing revisions, and return `{ok, ExpectedRevision + length(Events)}`
+on success. An empty batch checks the revision but records no ID. A mismatch
+returns `{error, {wrong_expected_revision, Expected, Actual}}`.
+
+Aggregates append against their applied revision, independently of caller
+preconditions. On a conflict the aggregate catches up without retrying the
+decision. The command API reports `wrong_expected_sequence` for an unrelated
+conflict; the example HTTP API maps it to `409` with `expected` and `actual`
+fields. An uncertain append stops the worker without applying speculative events.
 
 #### Command envelopes
 
@@ -243,9 +218,9 @@ payloads. A committed ID returns `ok` without another decision or append.
 A rejection or success without events leaves no record; retrying evaluates
 the command again.
 
-Each aggregate rebuilds an in-memory index of committed command IDs by scanning
-its stream on startup. The index grows with the number of distinct committed
-IDs.
+The event store answers `command_committed/2` from the entire stream, including
+the prefix covered by a snapshot. A failed lookup returns
+`{error, {command_lookup_failed, Reason}}` without a decision or append.
 
 #### Projections
 
@@ -270,7 +245,8 @@ caching state, or any other context needed to maintain a derived, rebuildable,
 query-oriented view. Projections are not intended for arbitrary reactions such
 as emails, webhooks, or commands.
 
-`es_projection` exposes two distinct consumption modes:
+Each scan captures the last published global position once. Later publications
+belong to the next scan. `es_projection` exposes two consumption modes:
 
 - `run_once/3` initializes the projection, folds the global log from
   `start_position` (default `0`), calls `handle_event/3` for selected events,
@@ -495,6 +471,7 @@ sequenceDiagram
     participant AggMgr as es_kernel_mgr_aggregate
     participant AggSup as es_kernel_aggregate_sup
     participant Agg as es_kernel_aggregate
+    participant Store as Event Store
     participant DomainModule as Domain runtime
 
     User ->> Kernel: es_kernel:dispatch(Envelope)
@@ -506,9 +483,13 @@ sequenceDiagram
     end
 
     AggMgr -) Agg: forward envelope without waiting
-    Agg ->> Agg: check command ID, then expected revision
+    Agg ->> Store: command_committed(Stream, CommandId)
+    Store -->> Agg: {ok, false}
+    Agg ->> Agg: check expected revision
     Agg ->> DomainModule: handle_command(Data, State)
-    Agg ->> Agg: validate current versions, then append envelopes
+    Agg ->> Agg: validate current versions
+    Agg ->> Store: append(Stream, Revision, Envelopes)
+    Store -->> Agg: {ok, NewRevision}
 
     loop For each Event
         Agg ->> DomainModule: apply_event(Event, State)
@@ -658,8 +639,15 @@ When no messages are received within the timeout window:
 
 #### Snapshots
 
-Snapshots are saved after commits but are not read on rehydration yet: the
-kernel has no trustworthy revision bound, so it replays the whole stream.
+Recovery first captures the committed stream head `H`. It asks the snapshot
+store for the latest revision `K` at or below `H`. If the stream and current
+domain version match, the worker uses the saved state without calling `init`
+and replays only `[K + 1, H + 1)`. At `K = H` it reads no event page.
+A missing, unreadable or incompatible snapshot means replay from the initial
+state. A failed head read, a gap or an incomplete replay prevents activation.
+
+Change `snapshot_version` whenever the stored state would no longer equal
+replay of the same prefix under the current domain rules.
 
 A snapshot is saved when all of these hold:
 
@@ -683,7 +671,7 @@ A failed save is logged and never affects the committed events.
 ```
 
 `snapshot_interval` can also be passed to `es_kernel_aggregate:start_link/4`.
-`0` (the default) disables snapshotting.
+`0` (the default) disables writes, not recovery from an existing snapshot.
 
 ### Aggregate Manager
 

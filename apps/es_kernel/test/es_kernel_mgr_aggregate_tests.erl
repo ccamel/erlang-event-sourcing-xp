@@ -27,13 +27,7 @@ setup() ->
         bank_account, #{domain => #{runtime => erlang, module => bank_account_aggregate}}
     ),
 
-    StoreContext = es_kernel_app:get_store_context(),
-    {EventStore, SnapshotStore} = StoreContext,
-    EventStore:start(),
-    case SnapshotStore =:= EventStore of
-        true -> ok;
-        false -> SnapshotStore:start()
-    end,
+    ok = es_store_ets:start(),
 
     %% Start the aggregate supervisor needed by the manager
     case whereis(es_kernel_aggregate_sup) of
@@ -51,11 +45,9 @@ setup() ->
             unlink(MgrPid),
             exit(MgrPid, kill),
             timer:sleep(10)
-    end,
+    end.
 
-    StoreContext.
-
-teardown({EventStore, SnapshotStore}) ->
+teardown(_) ->
     %% Stop the manager if running
     case whereis(es_kernel_mgr_aggregate) of
         undefined ->
@@ -76,13 +68,7 @@ teardown({EventStore, SnapshotStore}) ->
             %% Wait for it to terminate
             timer:sleep(10)
     end,
-    case SnapshotStore =:= EventStore of
-        true ->
-            EventStore:stop();
-        false ->
-            SnapshotStore:stop(),
-            EventStore:stop()
-    end.
+    ok = es_store_ets:stop().
 
 %%%  Test cases
 
@@ -95,14 +81,13 @@ agg_id(AggregateType, Id) ->
 cmd(Type, Id, Payload) ->
     es_contract_command_envelope:new({bank_account, Id}, es_contract_command:new(Type, 1, Payload)).
 
--define(assertState(Pid, Id, ExpectedState, ExpectedSeq), begin
-    StoreCtx = es_kernel_app:get_store_context(),
+-define(assertState(Pid, Id, ExpectedState, ExpectedSeq),
     ?assertMatch(
-        {state, bank_account, #{runtime := erlang, module := bank_account_aggregate}, _, StoreCtx,
-            Id, ExpectedState, ExpectedSeq, _, _, _, _, _},
+        {state, {bank_account, Id}, _, _, _, {materialization, ExpectedState, ExpectedSeq}, _, _, _,
+            _},
         sys:get_state(Pid)
     )
-end).
+).
 
 aggregate_behaviour() ->
     Pid = start_mgr(5000),
@@ -152,8 +137,8 @@ native_command_boundary() ->
             {error, {precondition_failed, 0, 1}},
             es_kernel:dispatch(Envelope#{headers := Headers#{id := <<43:128>>}})
         ),
-        [Event] = es_kernel_store:retrieve_events(
-            es_kernel_app:get_store_context(), Target, es_contract_range:new(1, infinity)
+        {ok, [Event]} = es_kernel_store:read_stream(
+            es_kernel_app:get_store_context(), Target, {1, infinity}, 2
         ),
         ?assertMatch(#{data := #{type := captured, schema_version := 1, payload := Data}}, Event),
         ?assertEqual(Metadata, maps:get(metadata, Event)),

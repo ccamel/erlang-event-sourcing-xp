@@ -6,13 +6,12 @@
 -export([open/1, read/2, append/5, encode/1, verify/2, temporary_path/1]).
 -export_type([journal/0]).
 
--type entry() :: {es_contract_event_store:position(), es_contract_event_envelope:t()}.
 -record(log, {
     path :: string(),
     service :: pid(),
     pending :: atomics:atomics_ref(),
     bytes = <<>> :: binary(),
-    entries = [] :: [entry()],
+    entries = [] :: [es_contract_event_store:positioned_event()],
     heads = #{} :: map(),
     commands = #{} :: map(),
     next = 0 :: non_neg_integer()
@@ -204,10 +203,7 @@ take(N, _, _, _, {_, To}, _) when N >= To ->
 take(N, _, Rest, Scope, {From, _} = Range, Limit) when N < From ->
     page(Rest, Scope, Range, Limit);
 take(_, Item, Rest, Scope, Range, Limit) ->
-    [Item | page(Rest, Scope, Range, decrement(Limit))].
-
-decrement(infinity) -> infinity;
-decrement(N) -> N - 1.
+    [Item | page(Rest, Scope, Range, Limit - 1)].
 
 -spec append(
     journal(),

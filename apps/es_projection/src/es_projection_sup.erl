@@ -18,7 +18,7 @@ start_link() ->
 -spec start_projection(StoreContext, ProjectionModule, Options) ->
     supervisor:startchild_ret()
 when
-    StoreContext :: es_kernel_store:store_context(),
+    StoreContext :: es_kernel_store:t(),
     ProjectionModule :: module(),
     Options :: es_projection:options().
 start_projection(StoreContext, ProjectionModule, Options) ->

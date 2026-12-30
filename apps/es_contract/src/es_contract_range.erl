@@ -20,9 +20,11 @@ Ranges are half-open: they include the lower bound but exclude the upper bound.
     upper_bound/1
 ]).
 
--export_type([range/0]).
+-export_type([bounded/0, unbounded/0, range/0]).
 
--type range() :: {non_neg_integer(), non_neg_integer() | infinity}.
+-type bounded() :: {non_neg_integer(), non_neg_integer()}.
+-type unbounded() :: {non_neg_integer(), infinity}.
+-type range() :: bounded() | unbounded().
 
 -doc """
 Create a new half-open range `[From, To)`.

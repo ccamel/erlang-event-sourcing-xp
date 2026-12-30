@@ -5,7 +5,7 @@
 -include_lib("eunit/include/eunit.hrl").
 
 -define(TYPE, es_kernel_custom_runtime_test).
--define(STORE, {es_store_ets, es_store_ets}).
+-define(STORE, es_kernel_store:new(es_store_ets, es_store_ets)).
 
 custom_runtime_aggregate_test() ->
     ok = es_kernel_registry:register(?TYPE, #{domain => domain()}),
@@ -72,7 +72,8 @@ replay_without_version_callback() ->
         ?assertEqual(ok, execute(Pid, Id, credit, 2)),
         ?assertEqual(ok, execute(Pid, Id, credit, 3)),
         ?assertEqual(ok, execute(Pid, Id, credit, 1)),
-        ?assertEqual(not_found, es_kernel_store:load_snapshot(?STORE, Stream, 3))
+        ?assertEqual(not_found, es_kernel_store:load_snapshot(?STORE, Stream, 3)),
+        ok = es_kernel_store:store_snapshot(?STORE, es_contract_snapshot:new(Stream, 3, 1, 0, 0))
     end),
     with_aggregate(Id, #{}, fun(Pid) ->
         ?assertEqual(ok, execute(Pid, Id, withdraw, 28)),
@@ -184,7 +185,8 @@ history_test() ->
         {ok, 4} = es_kernel_store:append(?STORE, Stream, 3, [Broken]),
         Failure = {upcast_failed, {credited, 2}, bad_amount},
         ?assertMatch(
-            {error, {{normalization_failed, Stream, 4, Failure}, _}}, start_unlinked(Type, Id)
+            {error, {rehydration_failed, {normalization_failed, 4, Failure}}},
+            start_unlinked(Type, Id)
         ),
         ?assertEqual(
             {error, {normalization_failed, Stream, 4, 3, Failure}},
@@ -199,7 +201,10 @@ failure_lifecycle_test() ->
     ok = es_kernel_registry:register(apply_failure, #{domain => (domain())#{fail => apply}}),
     with_store(fun() ->
         Id = make_ref(),
-        ?assertEqual({error, {runtime_failure, timeout}}, start_unlinked(init_failure, Id)),
+        ?assertEqual(
+            {error, {rehydration_failed, {initialization_failed, timeout}}},
+            start_unlinked(init_failure, Id)
+        ),
         {ok, Pid} = start_unlinked(?TYPE, Id),
         Ref = monitor(process, Pid),
         ?assertEqual(
@@ -213,7 +218,10 @@ failure_lifecycle_test() ->
         Monitor = monitor(process, Writer),
         ?assertExit(_, es_kernel_aggregate:execute(Writer, Cmd)),
         ?assertMatch({{runtime_failure, timeout}, _}, down(Monitor)),
-        ?assertMatch({error, {{runtime_failure, timeout}, _}}, start_unlinked(apply_failure, Id)),
+        ?assertEqual(
+            {error, {rehydration_failed, {evolution_failed, 1, timeout}}},
+            start_unlinked(apply_failure, Id)
+        ),
         ?assertMatch([#{data := #{payload := {credit, 6}}}], events(Stream))
     end).
 
@@ -236,14 +244,9 @@ envelope(Id, Type, Payload) ->
     es_contract_command_envelope:new({?TYPE, Id}, es_contract_command:new(Type, 1, Payload)).
 
 events(Stream) ->
-    {ok, Events} = es_kernel_store:fold(
-        ?STORE,
-        Stream,
-        fun(Event, _Sequence, Acc) -> [Event | Acc] end,
-        [],
-        es_contract_range:new(1, infinity)
-    ),
-    lists:reverse(Events).
+    {ok, Head} = es_kernel_store:head(?STORE, Stream),
+    {ok, Events} = es_kernel_store:read_stream(?STORE, Stream, {1, infinity}, Head + 1),
+    Events.
 
 with_aggregate(Id, Options, Fun) ->
     {ok, Pid} = es_kernel_aggregate:start_link(?TYPE, Id, ?STORE, Options#{timeout => 60000}),

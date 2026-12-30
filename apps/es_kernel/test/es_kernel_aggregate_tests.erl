@@ -2,7 +2,7 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
--export([fold/4, append/3]).
+-export([head/1, command_committed/2, append/3]).
 
 suite_test_() ->
     TestCases =
@@ -32,34 +32,18 @@ setup() ->
     es_kernel_registry:register(
         bank_account, #{domain => #{runtime => erlang, module => bank_account_aggregate}}
     ),
-    StoreContext = es_kernel_app:get_store_context(),
-    {EventStore, SnapshotStore} = StoreContext,
-    EventStore:start(),
-    case SnapshotStore =:= EventStore of
-        true -> ok;
-        false -> SnapshotStore:start()
-    end,
-    StoreContext.
+    ok = es_store_ets:start().
 
-teardown({EventStore, SnapshotStore}) ->
-    case SnapshotStore =:= EventStore of
-        true ->
-            EventStore:stop();
-        false ->
-            SnapshotStore:stop(),
-            EventStore:stop()
-    end.
+teardown(_) ->
+    ok = es_store_ets:stop().
 
-%%%  Test cases
-
--define(assertState(Pid, Id, ExpectedState, ExpectedSeq), begin
-    StoreCtx = es_kernel_app:get_store_context(),
+-define(assertState(Pid, Id, ExpectedState, ExpectedSeq),
     ?assertMatch(
-        {state, bank_account, #{runtime := erlang, module := bank_account_aggregate}, _, StoreCtx,
-            Id, ExpectedState, ExpectedSeq, _, _, _, _, _},
+        {state, {bank_account, Id}, _, _, _, {materialization, ExpectedState, ExpectedSeq}, _, _, _,
+            _},
         sys:get_state(Pid)
     )
-end).
+).
 
 cmd(Type, Id, Payload) ->
     es_contract_command_envelope:new({bank_account, Id}, es_contract_command:new(Type, 1, Payload)).
@@ -226,13 +210,11 @@ aggregate_snapshot_rehydration() ->
     ?assertEqual(ok, es_kernel_aggregate:execute(Pid1, cmd(deposit, AggId, #{amount => 150}))),
     ?assertState(Pid1, AggId, #{balance := 400}, 4),
 
-    %% Stop the aggregate, then leave a snapshot that disagrees with the history
+    %% A snapshot from an incompatible version must not replace the committed balance.
     gen_server:stop(Pid1),
     ok = es_kernel_store:store_snapshot(
-        StoreContext, es_contract_snapshot:new(StreamId, 4, 1, 0, #{balance => 0})
+        StoreContext, es_contract_snapshot:new(StreamId, 4, 2, 0, #{balance => 0})
     ),
-
-    %% Without a trustworthy revision bound, rehydration replays the whole history
     {ok, Pid2} =
         es_kernel_aggregate:start_link(
             bank_account,
@@ -270,12 +252,12 @@ aggregate_retry_after_rehydration() ->
             es_kernel_aggregate:execute(Rehydrated, cmd(withdraw, Id, #{amount => 2}))
         ),
         ?assertMatch(
-            [
+            {ok, [
                 #{headers := #{sequence := 1}},
                 #{headers := #{sequence := 2}},
                 #{headers := #{sequence := 3}}
-            ],
-            es_kernel_store:retrieve_events(Store, Stream, es_contract_range:new(1, infinity))
+            ]},
+            es_kernel_store:read_stream(Store, Stream, {1, infinity}, 4)
         )
     after
         gen_server:stop(Rehydrated)
@@ -304,15 +286,14 @@ aggregate_custom_now_fun() ->
     ?assertEqual(ok, es_kernel_aggregate:execute(Pid, Command)),
 
     %% Retrieve persisted events and assert the timestamp matches the injected Now
-    Events = es_kernel_store:retrieve_events(
-        StoreContext, StreamId, es_contract_range:new(0, infinity)
-    ),
+    {ok, Events} = es_kernel_store:read_stream(StoreContext, StreamId, {1, infinity}, 2),
     [#{headers := #{recorded_at := EventTimestamp}, metadata := #{timestamp := 0}}] = Events,
     ?assertEqual(Now, EventTimestamp).
 
 %% Lose the reply after a real commit, not the commit itself.
-fold(Stream, Fun, Acc, Range) ->
-    es_store_ets:fold(Stream, Fun, Acc, Range).
+head(Stream) -> es_store_ets:head(Stream).
+
+command_committed(Stream, Id) -> es_store_ets:command_committed(Stream, Id).
 
 append(Stream, Revision, Batch) ->
     {ok, _} = es_store_ets:append(Stream, Revision, Batch),
@@ -321,7 +302,7 @@ append(Stream, Revision, Batch) ->
 lost_ack() ->
     Id = make_ref(),
     Command = cmd(deposit, Id, #{amount => 17}),
-    {ok, Writer} = es_kernel_aggregate:start_link(bank_account, Id, {?MODULE, undefined}),
+    {ok, Writer} = es_kernel_aggregate:start_link(bank_account, Id, es_kernel_store:new(?MODULE)),
     Monitor = monitor(process, Writer),
     ?assertEqual(
         {error, {outcome_unknown, lost_ack}}, es_kernel_aggregate:execute(Writer, Command)
@@ -391,10 +372,8 @@ aggregate_concurrent_writers() ->
             lists:sort([Result || {_, Result} <- Results])
         ),
         [{Loser, _}] = [{Pid, Result} || {Pid, {error, _} = Result} <- Results],
-        [#{headers := #{sequence := 1}, data := #{payload := #{amount := Balance}}}] =
-            es_kernel_store:retrieve_events(
-                Store, {bank_account, Id}, es_contract_range:new(0, infinity)
-            ),
+        {ok, [#{headers := #{sequence := 1}, data := #{payload := #{amount := Balance}}}]} =
+            es_kernel_store:read_stream(Store, {bank_account, Id}, {1, infinity}, 2),
         %% A successful withdrawal proves the losing process survived and refreshed
         %% from the winner's committed history; the rejected deposit was not applied.
         ?assertEqual(
@@ -404,13 +383,10 @@ aggregate_concurrent_writers() ->
             {error, insufficient_funds},
             es_kernel_aggregate:execute(Loser, cmd(withdraw, Id, #{amount => 1}))
         ),
-        [
+        {ok, [
             #{headers := #{sequence := 1}},
             #{headers := #{sequence := 2}, data := #{payload := #{amount := Balance}}}
-        ] =
-            es_kernel_store:retrieve_events(
-                Store, {bank_account, Id}, es_contract_range:new(0, infinity)
-            )
+        ]} = es_kernel_store:read_stream(Store, {bank_account, Id}, {1, infinity}, 3)
     after
         lists:foreach(
             fun({Worker, Monitor}) ->
@@ -433,14 +409,14 @@ aggregate_retry_on_stale_writer() ->
     Debit = cmd(withdraw, Id, #{amount => 200}),
     try
         ok = es_kernel_aggregate:execute(A, Credit),
-        %% B decided at sequence 0; its optimistic append must lose to A.
+        %% B remains at revision zero. Every retry is answered by membership alone.
         ?assertEqual(ok, es_kernel_aggregate:execute(B, Credit)),
         ok = es_kernel_aggregate:execute(A, cmd(deposit, Id, #{amount => 100})),
         ok = es_kernel_aggregate:execute(A, Debit),
-        %% B only saw the first deposit, so it must check the log after rejecting.
+        %% A decision on B's stale state would reject the withdrawal.
         ?assertEqual(ok, es_kernel_aggregate:execute(B, Debit)),
         ok = es_kernel_aggregate:execute(A, cmd(deposit, Id, #{amount => 5})),
-        %% B's index is at revision 3. Check the unseen tail before rejecting the retry.
+        %% Membership also wins over B's stale precondition.
         Next = es_contract_command_envelope:new(
             {bank_account, Id}, es_contract_command:new(deposit, 1, #{amount => 1}), #{
                 expected_revision => 4
@@ -448,20 +424,8 @@ aggregate_retry_on_stale_writer() ->
         ),
         ok = es_kernel_aggregate:execute(A, Next),
         ?assertEqual(ok, es_kernel_aggregate:execute(B, Next)),
-        ?assertEqual(ok, es_kernel_aggregate:execute(B, cmd(deposit, Id, #{amount => 1}))),
-        ?assertMatch(
-            [
-                #{headers := #{sequence := 1}, data := #{type := deposited}},
-                #{headers := #{sequence := 2}, data := #{type := deposited}},
-                #{headers := #{sequence := 3}, data := #{type := withdrawn}},
-                #{headers := #{sequence := 4}, data := #{type := deposited}},
-                #{headers := #{sequence := 5}, data := #{type := deposited}},
-                #{headers := #{sequence := 6}, data := #{type := deposited}}
-            ],
-            es_kernel_store:retrieve_events(
-                Store, {bank_account, Id}, es_contract_range:new(1, infinity)
-            )
-        )
+        ?assertState(B, Id, #{balance := 0}, 0),
+        ?assertEqual({ok, 5}, es_kernel_store:head(Store, {bank_account, Id}))
     after
         gen_server:stop(A),
         gen_server:stop(B)
@@ -508,9 +472,7 @@ aggregate_event_context() ->
     try
         ?assertEqual(ok, es_kernel_aggregate:execute(Pid, Command)),
         ?assertEqual(ok, es_kernel_aggregate:execute(Pid, NewCommand)),
-        [First, Second] = es_kernel_store:retrieve_events(
-            Store, {bank_account, Id}, es_contract_range:new(0, infinity)
-        ),
+        {ok, [First, Second]} = es_kernel_store:read_stream(Store, Target, {1, infinity}, 3),
         #{headers := #{id := FirstId, command_id := CommandId}} = First,
         #{headers := #{id := SecondId, command_id := NewCommandId}} = Second,
         ?assertNot(maps:is_key(tags, First)),
@@ -526,9 +488,8 @@ aggregate_event_context() ->
             ?assertEqual(
                 ok, es_kernel_aggregate:execute(Rehydrated, cmd(withdraw, Id, #{amount => 84}))
             ),
-            [ReplayedFirst, ReplayedSecond, _] = es_kernel_store:retrieve_events(
-                Store, {bank_account, Id}, es_contract_range:new(0, infinity)
-            ),
+            {ok, [ReplayedFirst, ReplayedSecond, _]} =
+                es_kernel_store:read_stream(Store, Target, {1, infinity}, 4),
             ?assertEqual([First, Second], [ReplayedFirst, ReplayedSecond])
         after
             gen_server:stop(Rehydrated)

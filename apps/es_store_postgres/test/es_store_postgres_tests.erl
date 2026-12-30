@@ -151,13 +151,13 @@ store_contract(Name) ->
             {error, {invalid_batch, invalid_message_fields}},
             es_store_postgres:append(StreamId, 0, [Event1, Unversioned])
         ),
-        ?_assertEqual({ok, []}, stored_events(StreamId)),
+        ?_assertEqual({ok, []}, es_store_postgres:read_stream(StreamId, {0, infinity}, 1)),
         ?_assertEqual({ok, 1}, es_store_postgres:append(StreamId, 0, [Event1])),
         ?_assertEqual(
             {ok, {<<"postgres_store_test">>, <<"created">>, 1}},
             indexed_event_fields(StreamId)
         ),
-        ?_assertEqual({ok, [Event1]}, stored_events(StreamId)),
+        ?_assertEqual({ok, [Event1]}, es_store_postgres:read_stream(StreamId, {0, infinity}, 2)),
         ?_assertEqual({ok, 1}, es_store_postgres:append(StreamId, 1, [])),
         ?_assertEqual(
             {error, {wrong_expected_revision, 0, 1}},
@@ -175,31 +175,18 @@ store_contract(Name) ->
             {error, {wrong_expected_revision, 0, 1}},
             es_store_postgres:append(StreamId, 0, [StaleEvent])
         ),
-        ?_assertEqual({ok, [created]}, event_types(StreamId)),
+        ?_assertEqual({ok, [Event1]}, es_store_postgres:read_stream(StreamId, {0, infinity}, 2)),
         ?_assertEqual({ok, 2}, es_store_postgres:append(StreamId, 1, [Event2])),
-        ?_assertEqual({ok, [updated]}, event_types(StreamId, es_contract_range:new(2, 3))),
-        ?_assertEqual({ok, [created, updated]}, event_types(StreamId)),
-        ?_assert(positions_are_increasing(StreamId)),
-        ?_assert(global_range_is_bounded(StreamId, Event1)),
+        ?_assertEqual({ok, [Event2]}, es_store_postgres:read_stream(StreamId, {2, 3}, 2)),
         ?_assertEqual(
-            {error, {error, stream_callback_failed}},
-            es_store_postgres:fold(
-                StreamId,
-                fun(_Event, _Sequence, _Acc) -> error(stream_callback_failed) end,
-                [],
-                es_contract_range:new(0, infinity)
-            )
+            {ok, [Event1, Event2]}, es_store_postgres:read_stream(StreamId, {0, infinity}, 3)
         ),
-        ?_assertEqual(
-            {error, {error, global_callback_failed}},
-            es_store_postgres:fold_all(
-                fun(_Event, _Position, _Acc) -> error(global_callback_failed) end,
-                [],
-                es_contract_range:new(0, infinity)
-            )
-        ),
+        ?_test(global_range(Event1, Event2)),
         ?_assertEqual({ok, 3}, es_store_postgres:append(StreamId, 2, [Event3])),
-        ?_assertEqual({ok, [created, updated, <<"archived">>]}, event_types(StreamId)),
+        ?_assertEqual(
+            {ok, [Event1, Event2, Event3]},
+            es_store_postgres:read_stream(StreamId, {0, infinity}, 4)
+        ),
         ?_test(raw_history_survives_reopen({postgres_store_test, {history, element(2, StreamId)}})),
         ?_test(corrupt_rows_are_not_rewritten(StreamId))
     ].
@@ -274,98 +261,10 @@ indexed_event_fields(StreamId) ->
         ok = epgsql:close(Connection)
     end.
 
-event_types(StreamId) ->
-    event_types(StreamId, es_contract_range:new(0, infinity)).
-
-event_types(StreamId, Range) ->
-    case
-        es_store_postgres:fold(
-            StreamId,
-            fun(#{data := #{type := Type}}, _Sequence, Types) -> [Type | Types] end,
-            [],
-            Range
-        )
-    of
-        {ok, Types} ->
-            {ok, lists:reverse(Types)};
-        {error, _Reason} = Error ->
-            Error
-    end.
-
-stored_events(StreamId) ->
-    case
-        es_store_postgres:fold(
-            StreamId,
-            fun(Event, _Sequence, Events) -> [Event | Events] end,
-            [],
-            es_contract_range:new(0, infinity)
-        )
-    of
-        {ok, Events} ->
-            {ok, lists:reverse(Events)};
-        {error, _Reason} = Error ->
-            Error
-    end.
-
-positions_are_increasing(StreamId) ->
-    case stream_positions(StreamId) of
-        {ok, [LaterPosition, EarlierPosition]} ->
-            EarlierPosition < LaterPosition;
-        _ ->
-            false
-    end.
-
-global_range_is_bounded(StreamId, FirstEvent) ->
-    case stream_positions(StreamId) of
-        {ok, [LaterPosition, EarlierPosition]} ->
-            case
-                global_events(
-                    StreamId, es_contract_range:new(EarlierPosition, LaterPosition)
-                )
-            of
-                {ok, [FirstEvent]} ->
-                    true;
-                _ ->
-                    false
-            end;
-        _ ->
-            false
-    end.
-
-stream_positions(StreamId) ->
-    es_store_postgres:fold_all(
-        fun
-            (#{headers := #{stream_id := EventStreamId}}, Position, Positions) when
-                EventStreamId =:= StreamId
-            ->
-                [Position | Positions];
-            (_Event, _Position, Positions) ->
-                Positions
-        end,
-        [],
-        es_contract_range:new(0, infinity)
-    ).
-
-global_events(StreamId, Range) ->
-    case
-        es_store_postgres:fold_all(
-            fun
-                (#{headers := #{stream_id := EventStreamId}} = Event, _Position, Events) when
-                    EventStreamId =:= StreamId
-                ->
-                    [Event | Events];
-                (_Event, _Position, Events) ->
-                    Events
-            end,
-            [],
-            Range
-        )
-    of
-        {ok, Events} ->
-            {ok, lists:reverse(Events)};
-        {error, _Reason} = Error ->
-            Error
-    end.
+global_range(Event1, Event2) ->
+    {ok, [{First, Event1}, {Second, Event2}]} = es_store_postgres:read_all({0, infinity}, 3),
+    ?assert(First < Second),
+    ?assertEqual({ok, [{First, Event1}]}, es_store_postgres:read_all({First, Second}, 2)).
 
 raw_history_survives_reopen(StreamId) ->
     Command = es_contract_command_envelope:new(
@@ -383,11 +282,13 @@ raw_history_survives_reopen(StreamId) ->
             {3, 3, #{1 => 17, 1.0 => 17.0}}
         ]
     ],
+    {ok, Previous} = es_store_postgres:global_head(),
     ?assertEqual({ok, 3}, es_store_postgres:append(StreamId, 0, History)),
     ok = application:stop(es_store_postgres),
     ok = es_store_postgres:start(),
-    ?assertEqual({ok, History}, stored_events(StreamId)),
-    ?assertEqual({ok, History}, global_events(StreamId, es_contract_range:new(0, infinity))).
+    ?assertEqual({ok, History}, es_store_postgres:read_stream(StreamId, {0, infinity}, 4)),
+    {ok, Rows} = es_store_postgres:read_all({Previous + 1, infinity}, 4),
+    ?assertEqual(History, [Event || {_, Event} <- Rows]).
 
 corrupt_rows_are_not_rewritten({Type, Name}) ->
     StreamId = {Type, {corrupt, Name}},
@@ -429,14 +330,13 @@ assert_corrupt_row(Connection, StreamId, Sequence, Bytes) ->
         "VALUES ('postgres_store_test', 'created', $1, $2, $1, $3, $4) RETURNING position",
         [Sequence, term_to_binary(StreamId, [compressed, deterministic]), Bytes, <<Sequence:128>>]
     ),
-    Fail = fun(_, _, _) -> error(delivered_corrupt_event) end,
     ?assertMatch(
         {error, {corrupted_event, _}},
-        es_store_postgres:fold(StreamId, Fail, [], es_contract_range:new(Sequence, Sequence + 1))
+        es_store_postgres:read_stream(StreamId, {Sequence, Sequence + 1}, 1)
     ),
     ?assertMatch(
         {error, {corrupted_event, _}},
-        es_store_postgres:fold_all(Fail, [], es_contract_range:new(Position, Position + 1))
+        es_store_postgres:read_all({Position, Position + 1}, 1)
     ),
     ?assertMatch(
         {ok, _, [{Bytes}]},
@@ -490,6 +390,14 @@ incompatible() ->
         ok = reopen(),
         ?assertMatch(
             {error, {storage_failure, {incompatible_journal, _}}}, es_store_postgres:head(S)
+        ),
+        ?assertMatch(
+            {error, {storage_failure, {incompatible_journal, _}}},
+            es_store_postgres:read_stream(S, {0, infinity}, 1)
+        ),
+        ?assertMatch(
+            {error, {storage_failure, {incompatible_journal, _}}},
+            es_store_postgres:read_all({0, infinity}, 1)
         ),
         {ok, _, [{Bytes}]} = epgsql:equery(C, "SELECT event FROM es_events"),
         ?assertEqual(E, binary_to_term(Bytes, [safe])),

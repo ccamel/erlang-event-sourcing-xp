@@ -24,7 +24,7 @@ supervisor.
 ]).
 
 -record(state, {
-    store :: es_kernel_store:store_context(),
+    store :: es_kernel_store:t(),
     opts ::
         #{
             timeout => timeout(),
@@ -41,7 +41,7 @@ supervisor.
 -doc """
 Start the singleton aggregate manager.
 
-- StoreContext is a `{EventStore, SnapshotStore}` tuple.
+- StoreContext is built with `es_kernel_store:new/1` or `es_kernel_store:new/2`.
 - Opts configures the aggregate processes:
   - `timeout`: Inactivity delay before passivation, in milliseconds (default: `5000`).
   - `now_fun`: Timestamp function (default: `erlang:system_time(millisecond)`).
@@ -50,7 +50,7 @@ Returns `{ok, Pid}` on success, or an error tuple if startup fails.
 The manager is registered with name `es_kernel_mgr_aggregate`.
 """.
 -spec start_link(StoreContext, Opts) -> gen_server:start_ret() when
-    StoreContext :: es_kernel_store:store_context(),
+    StoreContext :: es_kernel_store:t(),
     Opts ::
         #{
             timeout => timeout(),
@@ -92,7 +92,7 @@ dispatch(ServerRef, Envelope) ->
 Initializes the aggregate manager state from the store context and options.
 """.
 -spec init({StoreContext, Opts}) -> {ok, State} when
-    StoreContext :: es_kernel_store:store_context(),
+    StoreContext :: es_kernel_store:t(),
     Opts ::
         #{
             timeout => timeout(),

@@ -99,10 +99,8 @@ reject_corrupted_event() ->
     Stream = {user, <<"corrupt">>},
     {ok, 1} = es_store_ets:append(Stream, 0, [event(Stream)]),
     {Key, _} = Corrupt = corrupt(Stream, 1),
-    Range = es_contract_range:new(0, infinity),
-    Collect = fun(E, _, Acc) -> [E | Acc] end,
-    ?assertMatch({error, {corrupted_event, _}}, es_store_ets:fold(Stream, Collect, [], Range)),
-    ?assertMatch({error, {corrupted_event, _}}, es_store_ets:fold_all(Collect, [], Range)),
+    ?assertMatch({error, {corrupted_event, _}}, es_store_ets:read_stream(Stream, {0, infinity}, 1)),
+    ?assertMatch({error, {corrupted_event, _}}, es_store_ets:read_all({0, infinity}, 1)),
     ?assertEqual([Corrupt], ets:lookup(?EVENT_TABLE, Key)).
 
 event(Stream) ->

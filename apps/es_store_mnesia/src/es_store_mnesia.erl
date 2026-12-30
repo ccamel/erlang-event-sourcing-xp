@@ -16,8 +16,6 @@ published keys. Native terms retain exact identity for this journal's lifetime.
 -export([
     start/0,
     stop/0,
-    fold/4,
-    fold_all/3,
     append/3,
     command_committed/2,
     head/1,
@@ -175,7 +173,8 @@ transaction(Lock, Fun) ->
 %% Map keys compare in exact term order even inside an ordered_set.
 scope(Stream) -> #{Stream => true}.
 
--spec append(stream_id(), revision(), [event()]) -> {ok, revision()} | {error, term()}.
+-spec append(stream_id(), revision(), [event()]) ->
+    {ok, revision()} | {error, es_contract_event_store:append_error()}.
 append(Stream, Revision, Batch) ->
     maybe
         {ok, Id} ?= es_contract_event_store:validate_batch(Stream, Revision, Batch),
@@ -217,7 +216,7 @@ publish(Events, Positions, Scope, [#{headers := #{sequence := Seq}} = Event | Re
     publish(Events, Positions, Scope, Rest, Pos + 1).
 
 -spec command_committed(stream_id(), es_contract_command_envelope:id()) ->
-    {ok, boolean()} | {error, term()}.
+    {ok, boolean()} | {error, es_contract_event_store:read_error()}.
 command_committed(Stream, Id) ->
     transaction(read, fun(Events, _) ->
         {ok, committed(Events, {command, scope(Stream), Id})}
@@ -230,7 +229,7 @@ committed(Events, Key) ->
         _ -> mnesia:abort({corrupted_event, Key})
     end.
 
--spec head(stream_id()) -> {ok, revision()} | {error, term()}.
+-spec head(stream_id()) -> {ok, revision()} | {error, es_contract_event_store:read_error()}.
 head(Stream) ->
     transaction(read, fun(Events, _) -> {ok, revision(Events, scope(Stream))} end).
 
@@ -249,7 +248,7 @@ last_sequence(Events, Scope) ->
         _ -> 0
     end.
 
--spec global_head() -> {ok, position() | empty} | {error, term()}.
+-spec global_head() -> {ok, position() | empty} | {error, es_contract_event_store:read_error()}.
 global_head() ->
     transaction(read, fun(_, Positions) ->
         case last_position(Positions) of
@@ -265,12 +264,13 @@ last_position(Positions) ->
     end.
 
 -spec read_stream(stream_id(), es_contract_range:range(), pos_integer()) ->
-    {ok, [event()]} | {error, term()}.
+    {ok, [event()]} | {error, es_contract_event_store:read_error()}.
 read_stream(Stream, Range, Limit) ->
     read(scope(Stream), Range, Limit).
 
 -spec read_all(es_contract_range:range(), pos_integer()) ->
-    {ok, [{position(), event()}]} | {error, term()}.
+    {ok, [es_contract_event_store:positioned_event()]}
+    | {error, es_contract_event_store:read_error()}.
 read_all(Range, Limit) ->
     read(global, Range, Limit).
 
@@ -288,7 +288,7 @@ scan(global, {From, To}, Limit) ->
     transaction(read, fun(Events, Positions) ->
         ok = mnesia:read_lock_table(Events),
         End = min(To, last_position(Positions) + 1),
-        {ok, global_page(Events, Positions, From, End, min(Limit, End - From), [])}
+        {ok, global_page(Events, Positions, From, End, Limit, [])}
     end);
 scan(Scope, {From, To}, Limit) ->
     transaction(read, fun(Events, _) ->
@@ -327,28 +327,6 @@ event(Events, Key) ->
         _ ->
             mnesia:abort({corrupted_event, Key})
     end.
-
--spec fold(
-    stream_id(), fun((event(), sequence(), term()) -> term()), term(), es_contract_range:range()
-) ->
-    {ok, term()} | {error, term()}.
-fold(Stream, Fun, Acc, Range) ->
-    reduce(scan(scope(Stream), Range, infinity), Fun, Acc).
-
--spec fold_all(fun((event(), position(), term()) -> term()), term(), es_contract_range:range()) ->
-    {ok, term()} | {error, term()}.
-fold_all(Fun, Acc, Range) ->
-    reduce(scan(global, Range, infinity), Fun, Acc).
-
-%% Run consumer code once, outside Mnesia's retryable transaction.
-reduce({ok, Rows}, Fun, Acc) ->
-    Step = fun
-        ({Position, Event}, A) -> Fun(Event, Position, A);
-        (#{headers := #{sequence := Seq}} = Event, A) -> Fun(Event, Seq, A)
-    end,
-    {ok, lists:foldl(Step, Acc, Rows)};
-reduce({error, _} = Error, _, _) ->
-    Error.
 
 -spec store(snapshot()) -> ok | {error, es_contract_snapshot_store:store_error()}.
 store(Snapshot) ->
