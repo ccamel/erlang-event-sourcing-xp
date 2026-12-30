@@ -64,6 +64,7 @@ setup() ->
 
 teardown(RootDir) ->
     ok = es_store_ets:stop(),
+    ok = es_store_file:stop(),
     ok = es_store_mnesia:stop(),
     clear_mnesia_tables(),
     mnesia:stop(),
@@ -166,7 +167,9 @@ raw_history_and_legacy_rejection(Store) ->
         event_id => <<0:128>>,
         payload => #{}
     },
-    ?assertEqual(invalid(Store, invalid_event_envelope), Backend:append(?STREAM_A, 3, [Legacy])),
+    ?assertEqual(
+        {error, {invalid_batch, invalid_event_envelope}}, Backend:append(?STREAM_A, 3, [Legacy])
+    ),
     ?assertEqual(
         History,
         es_kernel_store:retrieve_events(Store, ?STREAM_A, es_contract_range:new(0, infinity))
@@ -373,22 +376,11 @@ wrong_stream_id(Store) ->
     ),
     ?assertEqual(ok, stop_store(Store)).
 
-invalid(?FILE_STORE_CONTEXT, Reason) -> {error, Reason};
-invalid(_, Reason) -> {error, {invalid_batch, Reason}}.
-
-conflict(?FILE_STORE_CONTEXT, Expected, Actual) ->
-    {error, {wrong_expected_sequence, Expected, Actual}};
-conflict(_, Expected, Actual) ->
-    {error, {wrong_expected_revision, Expected, Actual}}.
-
 backend_rejects_invalid_direct_append({EventStore, _} = Store) ->
     ?assertEqual(ok, start_store(Store)),
-    Expected =
-        case Store of
-            ?FILE_STORE_CONTEXT -> {error, invalid_expected_sequence};
-            _ -> invalid(Store, invalid_stream_or_revision)
-        end,
-    ?assertEqual(Expected, EventStore:append(?STREAM_A, -1, [])),
+    ?assertEqual(
+        {error, {invalid_batch, invalid_stream_or_revision}}, EventStore:append(?STREAM_A, -1, [])
+    ),
     ?assertEqual(ok, stop_store(Store)).
 
 append_conflicts_and_duplicate_batch_atomicity(Store) ->
@@ -405,7 +397,7 @@ append_conflicts_and_duplicate_batch_atomicity(Store) ->
 
     ?assertEqual({ok, 1}, es_kernel_store:append(Store, ?STREAM_A, 0, [Event])),
     ?assertEqual(
-        conflict(Store, 0, 1),
+        {error, {wrong_expected_revision, 0, 1}},
         es_kernel_store:append(Store, ?STREAM_A, 0, [event(?STREAM_A, retry, 1, Timestamp, #{})])
     ),
     ?assertEqual(
@@ -442,7 +434,7 @@ two_writer_conflict_and_batch_atomicity(Store) ->
     Results = append_concurrently(Store, Stream, EventA, EventB),
     ?assertEqual(2, length(Results)),
     ?assertEqual(1, length([ok || {ok, 1} <- Results])),
-    ?assert(lists:member(conflict(Store, 0, 1), Results)),
+    ?assert(lists:member({error, {wrong_expected_revision, 0, 1}}, Results)),
     StreamEvents = es_kernel_store:retrieve_events(
         Store, Stream, es_contract_range:new(0, infinity)
     ),
@@ -478,7 +470,7 @@ two_writer_conflict_and_batch_atomicity(Store) ->
     ?assertEqual([Winner, Event2], all_events(Store)),
     ?assertEqual({ok, 2}, es_kernel_store:append(Store, Stream, 2, [])),
     ?assertEqual(
-        conflict(Store, 1, 2),
+        {error, {wrong_expected_revision, 1, 2}},
         es_kernel_store:append(Store, Stream, 1, [])
     ),
     ?assertEqual(ok, stop_store(Store)).
@@ -647,12 +639,18 @@ file_rejects_legacy_log() ->
     Error = {error, {corrupted_event, legacy_split_journal}},
     ?assertEqual(Error, es_store_file:start()),
     Range = es_contract_range:new(0, infinity),
-    ?assertEqual(Error, es_store_file:fold(Stream, fun(_, _, Acc) -> Acc end, ok, Range)),
+    ?assertMatch(
+        {error, {storage_failure, _}},
+        es_store_file:fold(Stream, fun(_, _, Acc) -> Acc end, ok, Range)
+    ),
     %% Even a complete split index must not trigger an implicit import.
     Index = iolist_to_binary(io_lib:format("~0p.~n", [{0, Path, {Stream, 1}}])),
     ok = file:write_file(IndexPath, Index),
     ?assertEqual(Error, es_store_file:start()),
-    ?assertEqual(Error, es_store_file:append(Stream, 1, [event(Stream, updated, 2, 2, #{})])),
+    ?assertMatch(
+        {error, {storage_failure, _}},
+        es_store_file:append(Stream, 1, [event(Stream, updated, 2, 2, #{})])
+    ),
     ?assertEqual({error, enoent}, file:read_file(filename:join(Root, "event_log.dat"))),
     ?assertEqual({ok, Log}, file:read_file(Path)),
     ?assertEqual({ok, Index}, file:read_file(IndexPath)).

@@ -1,10 +1,10 @@
 {application, es_store_file, [
     {description, "File-backed event and snapshot store (pedagogical)"},
     {vsn, "0.1.0"},
-    {registered, []},
+    {registered, [es_store_file_sup, es_store_file]},
     {applications, [kernel, stdlib, crypto, es_contract]},
     {env, []},
-    {modules, [es_store_file, es_store_file_app, es_store_file_sup]},
+    {modules, [es_store_file, es_store_file_app, es_store_file_sup, es_store_file_journal]},
     {mod, {es_store_file_app, []}},
     {licenses, ["BSD 3-Clause"]},
     {links, []}

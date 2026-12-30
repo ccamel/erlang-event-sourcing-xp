@@ -11,5 +11,4 @@ start_link() ->
 -spec init([]) ->
     {ok, {{supervisor:strategy(), non_neg_integer(), pos_integer()}, [supervisor:child_spec()]}}.
 init([]) ->
-    %% No processes to supervise; keep the application running
-    {ok, {{one_for_one, 1, 5}, []}}.
+    {ok, {{one_for_one, 1, 5}, [es_store_file:child_spec()]}}.

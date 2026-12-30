@@ -445,12 +445,26 @@ within that horizon or cannot publish later.
 
 #### File journal
 
-The file backend uses one canonical UTF-8 term journal (`event_log.dat`) for both
-stream and global replay. Each append syncs a complete replacement and atomically
-renames it into place. This is O(total log size) per append and remains pedagogical,
-not a power-loss durability guarantee. Its shared-root lock supports one BEAM
-or distribution-connected nodes using the same absolute root; independent VMs
-sharing a directory are unsupported.
+Start `es_store_file` as an OTP application or call `es_store_file:start/0`.
+Use one VM with exclusive access to the directory and a local filesystem
+supporting atomic same-directory replacement. Do not share it between nodes.
+The direct reads, revision checks and command deduplication work as for ETS.
+Use values that round-trip exactly as UTF-8 Erlang terms. Back up the journal
+before switching: a command ID cannot recur in separate batches of one stream.
+
+The owner monitors the caller and grants one slot. Death before submission
+releases it without writing. After submission, the owner finishes the complete
+replacement even if the caller dies. It synchronizes, closes and verifies the
+temporary log before renaming it over `event_log.dat`. That rename publishes
+the batch. A lost reply can mean `outcome_unknown`; retry the same command ID.
+
+Recovery rebuilds both views and command membership from the validated canonical
+log only. If the owner died during rename, its successor first revokes the
+unique temporary source through the same OTP file service. No read can pass
+an unresolved rename. If that service was lost, stop the VM and establish
+exclusive access again before reopening. Never promote a leftover temporary
+file. Full-log replacement costs O(total log size). These guarantees cover
+process failure, not power loss, directory durability or network filesystems.
 
 ### Aggregate
 
