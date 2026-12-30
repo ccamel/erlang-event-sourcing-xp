@@ -64,7 +64,8 @@ http_api({Port, _Started}) ->
     ].
 
 http_conflict(Port) ->
-    Store = es_kernel_app:get_store_context(),
+    {ok, Instance} = es_kernel_instance:current(),
+    Store = es_kernel_instance:store(Instance),
     Stream = {bank_account, <<"123">>},
     Command = es_contract_command_envelope:new(
         Stream, es_contract_command:new(deposit, 1, #{amount => 50})

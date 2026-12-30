@@ -5,7 +5,7 @@
 -behaviour(gen_server).
 
 -export([
-    start_link/3, start_link/4,
+    start_link/3,
     handle_info/2,
     init/1,
     handle_call/3,
@@ -16,7 +16,24 @@
     execute/2
 ]).
 
--define(INACTIVITY_TIMEOUT, 5000).
+-export_type([options/0, rehydration_error/0]).
+
+-type options() :: #{
+    inactivity_timeout => timeout(),
+    snapshot_interval => non_neg_integer(),
+    snapshot_timeout => 1..4294967295,
+    now_fun => fun(() -> es_contract_envelope:timestamp())
+}.
+
+-record(context, {
+    instance :: es_kernel_instance:t(),
+    identity :: es_contract_aggregate:identity(),
+    domain :: es_contract_domain:descriptor(),
+    schema :: es_kernel_event_schema:t(),
+    options :: options()
+}).
+
+-type context() :: #context{}.
 
 -record(materialization, {
     state :: es_contract_aggregate:state(),
@@ -26,15 +43,15 @@
 -type materialization() :: #materialization{}.
 
 -record(state, {
-    stream :: es_contract_stream:id(),
-    domain :: es_contract_domain:descriptor(),
-    schema :: es_kernel_event_schema:t(),
-    store :: es_kernel_store:t(),
-    materialization :: materialization(),
-    timeout = ?INACTIVITY_TIMEOUT :: timeout(),
-    now_fun :: fun(() -> non_neg_integer()),
-    snapshot_interval = 0 :: non_neg_integer()
+    context :: context(),
+    materialization :: materialization()
 }).
+
+-type state() :: #state{}.
+-type notify() :: reference() | undefined.
+-type activation_failure() ::
+    {activation_failed, es_kernel_instance:admission_error()}
+    | {rehydration_failed, rehydration_error()}.
 
 -type rehydration_error() ::
     {head_failed, es_contract_event_store:read_error()}
@@ -46,43 +63,18 @@
     | {evolution_failed, es_contract_stream:sequence(), es_contract_domain:failure()}
     | {incomplete_replay, es_contract_aggregate:revision(), es_contract_aggregate:revision()}.
 
--opaque state() :: #state{}.
--export_type([state/0, rehydration_error/0]).
-
 -doc """
-Starts an aggregate process for a given aggregate type and aggregate ID.
-
-- AggregateType is the conceptual aggregate type (e.g., bank_account).
-- AggId is the aggregate identifier.
-- StoreContext selects the event store and optional snapshot store.
-- Opts controls inactivity timeout, time source, and snapshot interval.
-
-The aggregate type is resolved to its registered domain implementation in `init/1`.
-""".
--spec start_link(AggregateType, AggId, StoreContext, Opts) -> gen_server:start_ret() when
-    AggregateType :: es_contract_aggregate:type(),
-    AggId :: es_contract_aggregate:id(),
-    StoreContext :: es_kernel_store:t(),
-    Opts ::
-        #{
-            timeout => timeout(),
-            now_fun => fun(() -> non_neg_integer()),
-            snapshot_interval => non_neg_integer()
-        }.
-start_link(AggregateType, AggId, StoreContext, Opts) ->
-    gen_server:start_link(?MODULE, {AggregateType, AggId, StoreContext, Opts}, []).
-
--doc """
-Starts an aggregate process with default options.
+Starts a linked worker for one identity. OTP startup acknowledges configuration
+and registry resolution only. The guarded supervisor start supplies a reply
+alias for the result of admission and replay.
 """.
 -spec start_link(
-    AggregateType :: es_contract_aggregate:type(),
-    AggId :: es_contract_aggregate:id(),
-    StoreContext :: es_kernel_store:t()
-) ->
-    gen_server:start_ret().
-start_link(AggregateType, AggId, StoreContext) ->
-    start_link(AggregateType, AggId, StoreContext, #{}).
+    es_kernel_instance:t(), es_contract_aggregate:identity(), options() | {options(), reference()}
+) -> gen_server:start_ret().
+start_link(Instance, Identity, {Options, Notify}) when is_reference(Notify) ->
+    gen_server:start_link(?MODULE, {Instance, Identity, Options, Notify}, []);
+start_link(Instance, Identity, Options) ->
+    gen_server:start_link(?MODULE, {Instance, Identity, Options, undefined}, []).
 
 -doc """
 Executes a command on an aggregate process.
@@ -102,58 +94,30 @@ execute(Pid, Envelope) ->
         {error, Reason} ->
             {failed, {invalid_command_envelope, Reason}}
     end.
--doc """
-Initializes the aggregate process.
 
-Resolves the domain, rehydrates the aggregate and arms the inactivity timeout.
-Options control inactivity timeout, time source, and snapshot interval.
-""".
--spec init(
-    {AggregateType, AggregateId, StoreContext, Opts}
-) -> {ok, state(), timeout()} | {stop, term()} when
-    AggregateType :: es_contract_aggregate:type(),
-    AggregateId :: es_contract_aggregate:id(),
-    StoreContext :: es_kernel_store:t(),
-    Opts :: #{
-        timeout => timeout(),
-        now_fun => fun(() -> non_neg_integer()),
-        snapshot_interval => non_neg_integer()
-    }.
-init({Type, Id, Store, Opts}) ->
+-spec init({es_kernel_instance:t(), es_contract_aggregate:identity(), options(), notify()}) ->
+    {ok, context(), {continue, {activate, notify()}}} | {stop, term()}.
+init({Instance, {Type, _} = Identity, Options, Notify}) ->
     maybe
+        {ok, Normalized} ?= es_kernel_config:aggregate_options(Options),
         {ok, Domain} ?= es_kernel_registry:domain(Type),
-        {ok, Schema} = es_kernel_registry:event_schema(Type),
-        ok = es_kernel_store:monitor_journal(Store),
-        Stream = {Type, Id},
-        case rehydrate(Store, Stream, Domain, Schema) of
-            {ok, Materialization} ->
-                Timeout = maps:get(timeout, Opts, ?INACTIVITY_TIMEOUT),
-                State = #state{
-                    stream = Stream,
-                    domain = Domain,
-                    schema = Schema,
-                    store = Store,
-                    materialization = Materialization,
-                    timeout = Timeout,
-                    now_fun = maps:get(now_fun, Opts, fun() -> erlang:system_time(millisecond) end),
-                    snapshot_interval = maps:get(snapshot_interval, Opts, 0)
-                },
-                {ok, State, Timeout};
-            {error, Failure} ->
-                {stop, {rehydration_failed, Failure}}
-        end
+        {ok, Schema} ?= es_kernel_registry:event_schema(Type),
+        Context = #context{
+            instance = Instance,
+            identity = Identity,
+            domain = Domain,
+            schema = Schema,
+            options = Normalized
+        },
+        {ok, Context, {continue, {activate, Notify}}}
     else
         {error, Reason} -> {stop, Reason}
     end.
 
--spec rehydrate(
-    es_kernel_store:t(),
-    es_contract_stream:id(),
-    es_contract_domain:descriptor(),
-    es_kernel_event_schema:t()
-) ->
-    {ok, materialization()} | {error, rehydration_error()}.
-rehydrate(Store, Stream, Domain, Schema) ->
+-spec rehydrate(context()) -> {ok, materialization()} | {error, rehydration_error()}.
+rehydrate(#context{identity = Stream, domain = Domain, schema = Schema} = Context) ->
+    Store = store(Context),
+    ok = es_kernel_store:monitor_journal(Store),
     maybe
         {ok, Head} ?= replay_head(Store, Stream),
         {ok, Origin} ?= origin(Store, Stream, Head, Domain),
@@ -245,18 +209,22 @@ evolve(Domain, Event, State, Sequence) ->
     {reply, es_contract_command_outcome:t(), state(), timeout() | {continue, materialize()}}
     | {stop, normal, es_contract_command_outcome:t(), state()}.
 
--spec handle_call(es_contract_command_envelope:t(), gen_server:from(), state()) -> command_result().
-handle_call(#{headers := #{aggregate := Target}}, _, #state{stream = Stream} = State) when
-    Target =/= Stream
-->
+-spec handle_call
+    (ready, gen_server:from(), state()) -> {reply, ok, state(), timeout()};
+    (es_contract_command_envelope:t(), gen_server:from(), state()) -> command_result().
+handle_call(ready, _, State) ->
+    reply(ok, State);
+handle_call(
+    #{headers := #{aggregate := Target}}, _, #state{context = #context{identity = Stream}} = State
+) when Target =/= Stream ->
     reply({failed, {aggregate_identity_mismatch, Stream, Target}}, State);
 handle_call(
     #{headers := #{id := CommandId} = Headers} = Envelope,
     _From,
-    #state{store = Store, stream = Stream, materialization = Current} = State
+    #state{context = Context, materialization = Current} = State
 ) ->
     Revision = Current#materialization.revision,
-    case es_kernel_store:command_committed(Store, Stream, CommandId) of
+    case es_kernel_store:command_committed(store(Context), Context#context.identity, CommandId) of
         {ok, true} ->
             reply(already_committed, State);
         {ok, false} ->
@@ -272,24 +240,61 @@ handle_call(
             reply({failed, {command_lookup_failed, Reason}}, State)
     end.
 
-reply(Outcome, State) ->
-    {reply, Outcome, State, State#state.timeout}.
+store(#context{instance = Instance}) ->
+    es_kernel_instance:store(Instance).
 
+inactivity_timeout(#state{context = #context{options = #{inactivity_timeout := Timeout}}}) ->
+    Timeout.
+
+reply(Outcome, State) ->
+    {reply, Outcome, State, inactivity_timeout(State)}.
+
+%% Startup continuations precede every request, including readiness probes.
+%% Carry the reply alias only until admission and replay are complete.
+-spec handle_continue
+    ({activate | rehydrate, notify()}, context()) ->
+        {noreply, context(), {continue, {rehydrate, notify()}}}
+        | {noreply, state(), timeout()}
+        | {stop, activation_failure(), context()};
+    (materialize(), state()) ->
+        {noreply, state(), timeout()} | {stop, {evolution_failed, pos_integer(), term()}, state()}.
+handle_continue({activate, Notify}, #context{instance = Instance, identity = Identity} = Context) ->
+    case es_kernel_instance:admit(Instance, Identity) of
+        ok -> {noreply, Context, {continue, {rehydrate, Notify}}};
+        {error, Reason} -> stop_activation(Notify, {activation_failed, Reason}, Context)
+    end;
+handle_continue({rehydrate, Notify}, Context) ->
+    case rehydrate(Context) of
+        {ok, Materialization} ->
+            Ready = #state{context = Context, materialization = Materialization},
+            notify(Notify, ok),
+            {noreply, Ready, inactivity_timeout(Ready)};
+        {error, Reason} ->
+            stop_activation(Notify, {rehydration_failed, Reason}, Context)
+    end;
 %% OTP sends the commit reply before this continuation, and runs it before
 %% taking another request. Never install a partially applied batch.
--spec handle_continue(materialize(), state()) ->
-    {noreply, state(), timeout()} | {stop, {evolution_failed, pos_integer(), term()}, state()}.
 handle_continue(
-    {materialize, Events, Revision}, #state{domain = Domain, materialization = M} = State
+    {materialize, Events, Revision}, #state{context = Context, materialization = M} = State
 ) ->
-    case materialize(Domain, Events, M) of
+    case materialize(Context#context.domain, Events, M) of
         {ok, #materialization{revision = Revision} = Next} ->
             Ready = State#state{materialization = Next},
-            maybe_save_snapshot(Ready),
-            {noreply, Ready, Ready#state.timeout};
+            maybe_save_snapshot(Context, Next),
+            {noreply, Ready, inactivity_timeout(Ready)};
         {error, Failure} ->
             {stop, Failure, State}
     end.
+
+stop_activation(Notify, Reason, Context) ->
+    notify(Notify, {error, Reason}),
+    {stop, Reason, Context}.
+
+notify(undefined, _) ->
+    ok;
+notify(Alias, Result) ->
+    Alias ! {Alias, self(), Result},
+    ok.
 
 materialize(_, [], Current) ->
     {ok, Current};
@@ -301,32 +306,32 @@ materialize(Domain, [Event | Rest], #materialization{state = State, revision = R
 
 -spec handle_cast(term(), state()) -> {noreply, state(), timeout()}.
 handle_cast(_Message, State) ->
-    {noreply, State, State#state.timeout}.
+    {noreply, State, inactivity_timeout(State)}.
 
 terminate(_Reason, _State) ->
     ok.
 
 handle_info({journal_down, _, process, _, _}, State) ->
     {stop, normal, State};
-handle_info(timeout, #state{stream = Stream, materialization = Current} = State) ->
+handle_info(timeout, #state{context = Context, materialization = Current} = State) ->
     logger:info("Passivating aggregate ~p at revision ~p", [
-        Stream, Current#materialization.revision
+        Context#context.identity, Current#materialization.revision
     ]),
     {stop, normal, State};
 handle_info(_Info, State) ->
-    {noreply, State, State#state.timeout}.
+    {noreply, State, inactivity_timeout(State)}.
 
 code_change(_OldVsn, State, _Extra) ->
     {ok, State}.
 
 -spec decide(es_contract_command_envelope:t(), state()) -> command_result().
-decide(#{data := Command} = Envelope, #state{domain = Domain, materialization = Current} = State) ->
-    DomainState = Current#materialization.state,
-    case es_kernel_domain:handle_command(Domain, Command, DomainState) of
+decide(#{data := Command} = Envelope, #state{context = Context, materialization = M} = State) ->
+    DomainState = M#materialization.state,
+    case es_kernel_domain:handle_command(Context#context.domain, Command, DomainState) of
         {ok, {accepted, []}} ->
             reply(accepted_noop, State);
         {ok, {accepted, Events}} when is_list(Events) ->
-            case validate_emissions(State#state.schema, Events, 1) of
+            case validate_emissions(Context#context.schema, Events, 1) of
                 ok -> publish(Events, Envelope, State);
                 {error, Reason} -> reply({failed, Reason}, State)
             end;
@@ -348,10 +353,10 @@ validate_emissions(Schema, [Event | Rest], Index) ->
 publish(
     Events,
     #{headers := #{aggregate := StreamId}} = Envelope,
-    #state{store = Store, materialization = Current, now_fun = NowFun} = State
+    #state{context = Context, materialization = Current} = State
 ) ->
     Revision = Current#materialization.revision,
-    RecordedAt = NowFun(),
+    RecordedAt = now_ms(Context),
     {Batch, _} = lists:mapfoldl(
         fun(Event, Seq) ->
             {es_contract_event_envelope:new(Envelope, Seq, RecordedAt, Event), Seq + 1}
@@ -359,7 +364,7 @@ publish(
         Revision + 1,
         Events
     ),
-    case es_kernel_store:append(Store, StreamId, Revision, Batch) of
+    case es_kernel_store:append(store(Context), StreamId, Revision, Batch) of
         {ok, NewRevision} ->
             {reply, {committed, NewRevision}, State,
                 {continue, {materialize, Events, NewRevision}}};
@@ -374,45 +379,33 @@ publish(
             {stop, normal, {failed, Reason}, State}
     end.
 
--doc """
-Saves a snapshot of the committed state when the sequence reaches a multiple of
-the configured interval, a snapshot store is configured and the domain declares
-a snapshot version. A failure never affects the committed events.
+now_ms(#context{options = #{now_fun := NowFun}}) ->
+    NowFun().
 
-- State is the current aggregate state record.
-""".
--spec maybe_save_snapshot(State) -> ok when State :: state().
+-spec maybe_save_snapshot(context(), materialization()) -> ok.
 maybe_save_snapshot(
-    #state{
-        snapshot_interval = Interval,
-        materialization = #materialization{revision = Sequence},
-        store = Store,
-        domain = Domain
-    } = State
+    #context{options = #{snapshot_interval := Interval}, domain = Domain} = Context,
+    #materialization{revision = Sequence} = Current
 ) when Interval > 0, Sequence rem Interval =:= 0 ->
-    case es_kernel_store:has_snapshot_store(Store) of
-        true -> save_snapshot(es_kernel_domain:snapshot_version(Domain), State);
+    case es_kernel_store:has_snapshot_store(store(Context)) of
+        true -> save_snapshot(es_kernel_domain:snapshot_version(Domain), Context, Current);
         false -> ok
     end;
-maybe_save_snapshot(_) ->
+maybe_save_snapshot(_, _) ->
     ok.
 
--spec save_snapshot(Version, state()) -> ok when
+-spec save_snapshot(Version, context(), materialization()) -> ok when
     Version :: undefined | es_contract_domain:result(es_contract_snapshot:version()).
-save_snapshot(undefined, _) ->
+save_snapshot(undefined, _, _) ->
     ok;
 save_snapshot(
     {ok, Version},
-    #state{
-        materialization = #materialization{state = DomainState, revision = Sequence},
-        store = Store,
-        stream = StreamId,
-        now_fun = NowFun
-    }
+    #context{identity = StreamId} = Context,
+    #materialization{state = DomainState, revision = Sequence}
 ) ->
     logger:info("Saving snapshot for ~p at sequence ~p", [StreamId, Sequence]),
-    Snapshot = es_contract_snapshot:new(StreamId, Sequence, Version, NowFun(), DomainState),
-    case es_kernel_store:store_snapshot(Store, Snapshot) of
+    Snapshot = es_contract_snapshot:new(StreamId, Sequence, Version, now_ms(Context), DomainState),
+    case es_kernel_store:store_snapshot(store(Context), Snapshot) of
         ok ->
             ok;
         {error, Reason} ->
@@ -420,9 +413,7 @@ save_snapshot(
                 "Snapshot save failed for ~p at seq ~p: ~p", [StreamId, Sequence, Reason]
             )
     end;
-save_snapshot(
-    {error, Failure}, #state{stream = Stream, materialization = Current}
-) ->
+save_snapshot({error, Failure}, #context{identity = Stream}, Current) ->
     logger:warning(
         "No snapshot version for ~p at seq ~p: ~p", [
             Stream, Current#materialization.revision, Failure

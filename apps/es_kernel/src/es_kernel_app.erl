@@ -1,80 +1,64 @@
 -module(es_kernel_app).
 -moduledoc """
-Application callback module for the event sourcing kernel.
-
-Defines the entry point for starting and stopping the es_kernel application
-within the Erlang/OTP application framework.
+OTP lifecycle owner. Publish only a fully started tree. Keep a closed descriptor
+across shutdown so the next serialized start can prove succession even after
+an abrupt failure. Store and runtime lifetimes belong to the host.
 """.
 
 -behaviour(application).
+-export([start/2, prep_stop/1, stop/1]).
+-export_type([state/0]).
 
--export([start/2, stop/1, get_store_context/0, get_aggregate_opts/0]).
+-type state() :: #{instance := es_kernel_instance:t(), drain_timeout := pos_integer()}.
 
--doc """
-Starts the es_kernel application.
-
-This function is called by the application controller when starting
-the es_kernel application. It starts the top-level supervisor.
-
-- StartType is the start type (normal, takeover, or failover).
-- StartArgs are application-specific start arguments.
-
-Function returns `{ok, Pid}` where Pid is the supervisor process,
-or `{error, Reason}` if startup fails.
-""".
--spec start(StartType, StartArgs) -> {ok, Pid} | {error, Reason} when
-    StartType :: application:start_type(),
-    StartArgs :: term(),
-    Pid :: pid(),
-    Reason :: term().
-start(_StartType, _StartArgs) ->
-    es_kernel_sup:start_link().
-
--doc """
-Stops the es_kernel application.
-
-This function is called by the application controller when stopping
-the es_kernel application.
-
-- State is the application state returned by start/2.
-
-Function returns `ok`.
-""".
--spec stop(State) -> ok when State :: term().
-stop(_State) ->
-    ok.
-
--doc "Build a context from the configured event store and optional snapshot store.".
--spec get_store_context() -> es_kernel_store:t().
-get_store_context() ->
-    EventStore = get_env_or_crash(event_store),
-    case application:get_env(es_kernel, snapshot_store) of
-        undefined -> es_kernel_store:new(EventStore);
-        {ok, SnapshotStore} -> es_kernel_store:new(EventStore, SnapshotStore)
+-spec start(application:start_type(), term()) -> {ok, pid(), state()} | {error, term()}.
+start(_Type, _Args) ->
+    maybe
+        {ok, Config} ?= es_kernel_config:load(),
+        ok ?= predecessor(maps:get(recovery_timeout, Config)),
+        Id = make_ref(),
+        {ok, Root, Sup} ?= es_kernel_sup:start_link(Id, Config),
+        Instance = es_kernel_instance:new(Id, Root, Sup, Config),
+        State = #{instance => Instance, drain_timeout => maps:get(drain_timeout, Config)},
+        case es_kernel_instance:publish(Instance) of
+            ok ->
+                {ok, Root, State};
+            {error, Reason} ->
+                ok = gen_server:stop(Root),
+                {error, Reason}
+        end
     end.
 
--doc """
-Retrieves aggregate options from the application environment.
-
-Currently supports configuring `snapshot_interval`.
-""".
--spec get_aggregate_opts() -> #{snapshot_interval := non_neg_integer()}.
-get_aggregate_opts() ->
-    #{snapshot_interval => get_non_neg_integer_env(snapshot_interval)}.
-
-get_non_neg_integer_env(Key) ->
-    Value = get_env_or_crash(Key),
-    case Value of
-        I when is_integer(I), I >= 0 ->
-            I;
-        Invalid ->
-            error({badarg, {Key, Invalid}})
+predecessor(Timeout) ->
+    case es_kernel_instance:lookup() of
+        none ->
+            ok;
+        {ok, Instance} ->
+            case es_kernel_instance:lifecycle(Instance) of
+                retired -> ok;
+                _ -> recover(Instance, Timeout)
+            end
     end.
 
-get_env_or_crash(Key) ->
-    case application:get_env(es_kernel, Key) of
-        {ok, Value} ->
-            Value;
-        undefined ->
-            error({missing_env, {es_kernel, Key}})
+recover(Instance, Timeout) ->
+    Root = es_kernel_instance:root(Instance),
+    case is_process_alive(Root) of
+        true ->
+            {error, {already_started, Root}};
+        false ->
+            ok = es_kernel_instance:close(Instance),
+            Sup = es_kernel_instance:aggregate_sup(Instance),
+            case es_kernel_recovery:await(Sup, Timeout) of
+                ok -> es_kernel_instance:retire(Instance);
+                {error, Reason} -> {error, {execution_authority_unavailable, Reason}}
+            end
     end.
+
+-spec prep_stop(state()) -> state().
+prep_stop(#{instance := Instance} = State) ->
+    ok = es_kernel_instance:close(Instance),
+    State.
+
+-spec stop(state()) -> ok.
+stop(#{instance := Instance}) ->
+    es_kernel_instance:close(Instance).

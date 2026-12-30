@@ -119,9 +119,24 @@ This project is structured around the core principles of Event Sourcing:
 - `es_contract` is an OTP-only library. Native domains, store adapters and runtimes can use its types, constructors and behaviours without `es_kernel`. The runtime descriptor type is `es_contract_domain:descriptor()`. Projection behaviours stay in `es_projection`.
 - Starting a store or runtime does not start `es_kernel`. Configure `event_store` (defaults to `es_store_ets`) and, optionally, `snapshot_store` (unset by default), then start the selected stores and kernel, e.g. `application:ensure_all_started([es_store_ets, es_kernel])`. The `es_xp` host ensures the configured stores are running before starting its projection and HTTP listener.
 - The top-level supervisor (`es_kernel_sup`) starts:
-  - `es_kernel_aggregate_sup`: a dynamic supervisor that spawns `es_kernel_aggregate` processes on demand.
-  - `es_kernel_mgr_aggregate`: a registered singleton that routes commands to aggregates and keeps track of live PIDs.
-- Commands are dispatched through the public API `es_kernel:dispatch/1`, which forwards to the registered manager.
+  - `es_kernel_aggregate_sup`: the sole authority for starting workers, one temporary child per aggregate identity. Losing this supervisor ends the entire instance.
+  - `es_kernel_resolution_sup`: supervises the registered command manager. Restarting either of these resolution processes leaves the aggregate workers intact.
+- `es_kernel:dispatch/1` validates the envelope and binds to one open instance. A delayed request cannot execute on a later application start.
+- Independent readers acquire `{ok, Instance} = es_kernel_instance:current()` and use `es_kernel_instance:store(Instance)`. Application environment changes take effect only at the next start.
+
+Kernel startup validates the selected store modules and the configuration,
+but does not open connections or read a journal. Start dependencies before
+admitting traffic and keep them available until kernel shutdown finishes.
+Workers must remain linked to their supervisor and must not trap exits,
+including inside callbacks.
+
+Shutdown closes the instance to new bindings and admissions. Before another
+start in the same VM, the kernel waits for the original aggregate supervisor
+to terminate and checks native parentage across the VM for surviving children.
+It observes those processes without killing or adopting them. `recovery_timeout`
+(default 5,000 ms) bounds this proof, not replay. If startup reports
+`execution_authority_unavailable`, wait for the old cohort to terminate and
+retry startup. A failed attempt leaves the old instance closed.
 
 ### Store abstraction
 
@@ -502,8 +517,11 @@ sequenceDiagram
     Kernel ->> AggMgr: route validated envelope
 
     alt aggregate not running
-        AggMgr ->> AggSup: start_aggregate(Type, Id, Store, Opts)
+        AggMgr ->> AggSup: locate or start by identity
         AggSup -->> AggMgr: {ok, Pid}
+        Agg ->> Agg: check parent and admit
+        Agg ->> Store: capture head and replay
+        Agg -->> AggMgr: ready
     end
 
     AggMgr -) Agg: forward envelope without waiting
@@ -650,10 +668,11 @@ This helps:
 - Keep the number of live processes bounded
 - Rehydrate state on demand from the event store
 
-Passivation is configured via a `timeout` value when the aggregate is started (defaults to 5000 ms):
+Set `inactivity_timeout` in the `es_kernel` application environment before
+startup (default 5,000 ms; `infinity` disables passivation):
 
 ```erlang
-es_kernel_aggregate:start_link(Type, Id, Store, #{timeout => 10000}).
+application:set_env(es_kernel, inactivity_timeout, 10000).
 ```
 
 When no messages are received within the timeout window:
@@ -695,12 +714,11 @@ A failed save is logged and never affects the committed events.
 ]}
 ```
 
-`snapshot_interval` can also be passed to `es_kernel_aggregate:start_link/4`.
-`0` (the default) disables writes, not recovery from an existing snapshot.
+`snapshot_interval` of `0` (the default) disables writes, not recovery from an existing snapshot.
 
 ### Aggregate Manager
 
-The _aggregate manager_ is a [gen_server](https://www.erlang.org/doc/apps/stdlib/gen_server.html) started by `es_kernel_sup` and registered as `es_kernel_mgr_aggregate`. It routes `es_contract_command_envelope:t()` to the right aggregate process, spins up instances via the dynamic supervisor, and monitors them to keep its registry clean. The store context is taken from the `es_kernel` application environment, and the public entrypoint `es_kernel:dispatch/1` forwards to this singleton.
+The _aggregate manager_ is a [gen_server](https://www.erlang.org/doc/apps/stdlib/gen_server.html) started by `es_kernel_resolution_sup` and registered as `es_kernel_mgr_aggregate`. Its cache is not an ownership registry. After a restart it rediscovers existing workers through the same aggregate supervisor.
 
 The manager is responsible for:
 
@@ -712,10 +730,10 @@ The manager is responsible for:
 
 The aggregate manager maintains a mapping of `{AggregateType, AggregateId}` to aggregate process PIDs. When a command is received (typically via `es_kernel:dispatch/1`):
 
-1. It reads `{AggregateType, AggregateId}` from `headers.aggregate`.
-2. The `aggregate_type` is resolved to its registered domain descriptor via `es_kernel_registry`.
-3. The internal `pids` map is checked for an existing aggregate instance.
-4. If none exists, the manager asks `es_kernel_aggregate_sup` to start the aggregate, monitors the new PID, and stores it in the registry.
+1. The manager checks the bound instance and reads `{AggregateType, AggregateId}` from `headers.aggregate`.
+2. It checks its PID cache, then asks the pinned aggregate supervisor for the child by identity on a miss.
+3. Only a missing child needs activation. The worker resolves its domain and schema, checks admission and replays before accepting requests.
+4. The manager monitors and caches the ready PID.
 5. The manager sends the command to the aggregate without waiting, then relays the result to the original caller. Calls to `es_kernel:dispatch/1` remain synchronous.
 6. When an aggregate terminates (passivation or crash), the manager evicts its PID so a new command can recreate it if needed.
 
@@ -733,6 +751,7 @@ flowchart LR
     Kernel((es_kernel<br>application)):::app
     KernelSup([es_kernel_sup]):::supervisor
     AggSup([es_kernel_aggregate_sup]):::supervisor
+    ResolutionSup([es_kernel_resolution_sup]):::supervisor
     AggMgr([es_kernel_mgr_aggregate<br>singleton]):::manager
 
     %% Aggregate Instances
@@ -741,7 +760,8 @@ flowchart LR
 
     Kernel --> KernelSup
     KernelSup -.->|supervises| AggSup
-    KernelSup -.->|supervises| AggMgr
+    KernelSup -.->|supervises| ResolutionSup
+    ResolutionSup -.->|supervises| AggMgr
     AggSup -.->|starts| AggOrder
     AggSup -.->|starts| AggUser
     AggMgr -->|cmd| AggOrder
@@ -757,13 +777,6 @@ flowchart LR
     classDef aggregate stroke:#222,stroke-width:1.5;
     classDef app stroke:#0b67a3,stroke-width:2;
 ```
-
-#### Options
-
-The manager options are applied to the aggregates it starts:
-
-- `timeout`: Inactivity timeout passed to aggregates.
-- `now_fun`: Function to provide timestamps for events/snapshots.
 
 ## Development
 

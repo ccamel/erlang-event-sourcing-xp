@@ -36,20 +36,8 @@ suite_test_() ->
     {foreach, fun setup/0, fun teardown/1, TestCases}.
 
 setup() ->
-    application:load(es_kernel),
     application:load(es_runtime_wasm),
-    Env = [
-        {App, Key, application:get_env(App, Key)}
-     || {App, Key} <- [
-            {es_kernel, event_store},
-            {es_kernel, snapshot_store},
-            {es_kernel, snapshot_interval},
-            {es_runtime_wasm, wasm_scratch_dir}
-        ]
-    ],
-    application:set_env(es_kernel, event_store, es_store_ets),
-    application:set_env(es_kernel, snapshot_store, es_store_ets),
-    application:set_env(es_kernel, snapshot_interval, 0),
+    Previous = application:get_env(es_runtime_wasm, wasm_scratch_dir),
     QjsModule = ensure_qjs(),
     SourcePath = fixture_path("campaign.js"),
     ok = filelib:ensure_dir(SourcePath),
@@ -57,11 +45,14 @@ setup() ->
     ScratchDir = fixture_path("scratch"),
     _ = file:del_dir_r(ScratchDir),
     application:set_env(es_runtime_wasm, wasm_scratch_dir, ScratchDir),
-    {ok, StartedApps} = application:ensure_all_started([es_store_ets, es_runtime_wasm, es_kernel]),
+    {ok, StartedApps} = application:ensure_all_started([es_store_ets, es_runtime_wasm]),
     register_domains(QjsModule, SourcePath),
-    {StartedApps, Env}.
+    Store = es_kernel_store:new(es_store_ets, es_store_ets),
+    Cleanup = es_kernel_fixture:start(Store, #{snapshot_interval => 0}),
+    {Cleanup, StartedApps, Previous}.
 
-teardown({StartedApps, Env}) ->
+teardown({Cleanup, StartedApps, Previous}) ->
+    ok = es_kernel_fixture:stop(Cleanup),
     lists:foreach(fun application:stop/1, lists:reverse(StartedApps)),
     _ = file:del_dir_r(fixture_path("scratch")),
     _ = file:delete(fixture_path("invalid-json.js")),
@@ -70,14 +61,10 @@ teardown({StartedApps, Env}) ->
     _ = file:delete(fixture_path("exit-zero.js")),
     _ = file:delete(fixture_path("exit-error.js")),
     _ = file:delete(fixture_path("duplicate-json.js")),
-    lists:foreach(
-        fun
-            ({App, Key, {ok, Value}}) -> application:set_env(App, Key, Value);
-            ({App, Key, undefined}) -> application:unset_env(App, Key)
-        end,
-        Env
-    ),
-    ok.
+    case Previous of
+        {ok, Value} -> application:set_env(es_runtime_wasm, wasm_scratch_dir, Value);
+        undefined -> application:unset_env(es_runtime_wasm, wasm_scratch_dir)
+    end.
 
 wasm_decision() ->
     Id = aggregate_id(),
@@ -194,7 +181,7 @@ wasm_snapshot_rehydration() ->
             headers := #{revision := 1, snapshot_version := 1},
             data := #{<<"claimed">> := false, <<"status">> := <<"open">>}
         }},
-        es_kernel_store:load_snapshot(es_kernel_app:get_store_context(), {?NORMAL_TYPE, Id}, 1)
+        es_kernel_store:load_snapshot(es_kernel_fixture:store(), {?NORMAL_TYPE, Id}, 1)
     ),
     {ok, Pid2} = start_aggregate(?NORMAL_TYPE, Id, #{}),
     ?assertEqual(
@@ -447,12 +434,7 @@ source_domain(Name, Source) ->
     domain(ensure_qjs(), SourcePath, 5000).
 
 start_aggregate(Type, Id, Opts) ->
-    es_kernel_aggregate:start_link(
-        Type,
-        Id,
-        es_kernel_app:get_store_context(),
-        maps:merge(#{timeout => 60000}, Opts)
-    ).
+    es_kernel_fixture:worker({Type, Id}, Opts#{inactivity_timeout => 60000}).
 
 envelope(Type, Id, CommandType) ->
     es_contract_command_envelope:new({Type, Id}, command(CommandType)).
@@ -463,7 +445,7 @@ command(Type) ->
     es_contract_command:new(Type, 1, #{}).
 
 events(Type, Id) ->
-    Store = es_kernel_app:get_store_context(),
+    Store = es_kernel_fixture:store(),
     Stream = {Type, Id},
     {ok, Head} = es_kernel_store:head(Store, Stream),
     {ok, Events} = es_kernel_store:read_stream(Store, Stream, {1, infinity}, Head + 1),

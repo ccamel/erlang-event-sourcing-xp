@@ -1,184 +1,121 @@
 -module(es_kernel_mgr_aggregate).
 -moduledoc """
-Singleton aggregate manager for the event sourcing kernel.
-
-This module implements a `gen_server` that manages all event-sourced
-aggregates. It routes envelopes by `headers.aggregate` and tracks one
-aggregate process per identity.
-
-The manager is registered as a singleton and started by the application
-supervisor.
+Relay commands within one kernel instance. The local PID index is a cache:
+on a miss the original supervisor may already own a worker for that identity.
 """.
 
 -behaviour(gen_server).
-
--export([
-    init/1,
-    handle_cast/2,
-    handle_call/3,
-    handle_info/2,
-    terminate/2,
-    start_link/2,
-    stop/1,
-    dispatch/2
-]).
+-export([start_link/3, dispatch/2, init/1, handle_call/3, handle_cast/2, handle_info/2]).
 
 -record(state, {
-    store :: es_kernel_store:t(),
-    opts ::
-        #{
-            timeout => timeout(),
-            now_fun => fun(() -> non_neg_integer()),
-            snapshot_interval => non_neg_integer()
-        },
-    pids :: #{es_contract_aggregate:identity() => pid()},
+    id :: es_kernel_instance:id(),
+    authority :: pid(),
+    options :: es_kernel_aggregate:options(),
+    resolution_timeout :: pos_integer(),
+    pids = #{} :: #{es_contract_aggregate:identity() => {pid(), reference()}},
     requests :: gen_server:request_id_collection()
 }).
 
--opaque state() :: #state{}.
--export_type([state/0]).
+-spec start_link(es_kernel_instance:id(), pid(), es_kernel_config:t()) -> gen_server:start_ret().
+start_link(Id, Authority, Config) ->
+    gen_server:start_link({local, ?MODULE}, ?MODULE, {Id, Authority, Config}, []).
 
--doc """
-Start the singleton aggregate manager.
-
-- StoreContext is built with `es_kernel_store:new/1` or `es_kernel_store:new/2`.
-- Opts configures the aggregate processes:
-  - `timeout`: Inactivity delay before passivation, in milliseconds (default: `5000`).
-  - `now_fun`: Timestamp function (default: `erlang:system_time(millisecond)`).
-
-Returns `{ok, Pid}` on success, or an error tuple if startup fails.
-The manager is registered with name `es_kernel_mgr_aggregate`.
-""".
--spec start_link(StoreContext, Opts) -> gen_server:start_ret() when
-    StoreContext :: es_kernel_store:t(),
-    Opts ::
-        #{
-            timeout => timeout(),
-            now_fun => fun(() -> non_neg_integer()),
-            snapshot_interval => non_neg_integer()
-        }.
-start_link(StoreContext, Opts) ->
-    gen_server:start_link({local, ?MODULE}, ?MODULE, {StoreContext, Opts}, []).
-
--doc """
-Stops the aggregate manager.
-
-- ServerRef is a reference to the gen_server (pid or registered name).
-""".
--spec stop(ServerRef) -> ok when ServerRef :: gen_server:server_ref().
-stop(ServerRef) ->
-    gen_server:stop(ServerRef).
-
--doc """
-Dispatches a command to the appropriate aggregate instance.
-
-- ServerRef is the pid or registered name of the manager process.
-- Envelope carries the target identity and versioned command.
-
-Relays the worker's outcome unchanged. Losing a reply after transmission
-does not establish whether the worker published the command.
-""".
--spec dispatch(gen_server:server_ref(), es_contract_command_envelope:t()) ->
+-spec dispatch(es_kernel_instance:t(), es_contract_command_envelope:t()) ->
     es_contract_command_outcome:t().
-dispatch(ServerRef, Envelope) ->
-    case es_contract_command_envelope:validate(Envelope) of
-        ok -> request(ServerRef, Envelope);
-        {error, Reason} -> {failed, {invalid_command_envelope, Reason}}
+dispatch(Instance, Envelope) ->
+    case whereis(?MODULE) of
+        undefined ->
+            {failed, {resolution_failed, {resolver_unavailable, noproc}}};
+        Manager ->
+            Request = gen_server:send_request(Manager, {dispatch, Instance, Envelope}),
+            case gen_server:receive_response(Request, infinity) of
+                {reply, Outcome} -> Outcome;
+                %% The relay may already have sent the command.
+                {error, {Reason, _}} -> {unknown, {transmission, Reason}}
+            end
     end.
 
-request(Name, Envelope) when is_atom(Name) ->
-    case whereis(Name) of
-        undefined -> {failed, kernel_unavailable};
-        Pid -> request(Pid, Envelope)
-    end;
-request(ServerRef, Envelope) ->
-    Request = gen_server:send_request(ServerRef, Envelope),
-    case gen_server:receive_response(Request, infinity) of
-        {reply, Outcome} -> Outcome;
-        {error, {Reason, _}} -> {unknown, {transmission, Reason}}
-    end.
-
--doc """
-Initializes the aggregate manager state from the store context and options.
-""".
--spec init({StoreContext, Opts}) -> {ok, State} when
-    StoreContext :: es_kernel_store:t(),
-    Opts ::
-        #{
-            timeout => timeout(),
-            now_fun => fun(() -> non_neg_integer()),
-            snapshot_interval => non_neg_integer()
-        },
-    State :: state().
-init({StoreContext, Opts}) ->
+init({Id, Authority, #{aggregate_options := Options, resolution_options := Policy}}) ->
     {ok, #state{
-        store = StoreContext,
-        opts = Opts,
-        pids = #{},
+        id = Id,
+        authority = Authority,
+        options = Options,
+        resolution_timeout = maps:get(resolution_timeout, Policy),
         requests = gen_server:reqids_new()
     }}.
 
--spec handle_call(es_contract_command_envelope:t(), gen_server:from(), state()) ->
-    {noreply, state()} | {reply, {failed, {resolution_failed, term()}}, state()}.
-handle_call(#{headers := #{aggregate := Target}} = Envelope, From, State) ->
-    case ensure_aggregate(Target, State) of
-        {ok, Pid, #state{requests = Requests} = NewState} ->
+handle_call({dispatch, Instance, #{headers := #{aggregate := Target}} = Envelope}, From, State) ->
+    maybe
+        ok ?= bound(Instance, State),
+        {ok, Pid, Next} ?= resolve(Instance, Target, State),
+        forward(Instance, Target, Pid, Envelope, From, Next)
+    else
+        {error, Reason} -> {reply, {failed, {resolution_failed, Reason}}, State}
+    end.
+
+bound(Instance, #state{id = Id, authority = Authority}) ->
+    case
+        es_kernel_instance:id(Instance) =:= Id andalso
+            es_kernel_instance:aggregate_sup(Instance) =:= Authority
+    of
+        true -> open(Instance);
+        false -> {error, kernel_instance_changed}
+    end.
+
+open(Instance) ->
+    case es_kernel_instance:check(Instance) of
+        ok -> ok;
+        {error, _} -> {error, kernel_closing}
+    end.
+
+resolve(Instance, Target, #state{pids = Pids, options = Options} = State) ->
+    case Pids of
+        #{Target := {Pid, _}} ->
+            {ok, Pid, State};
+        #{} ->
+            maybe
+                Deadline = es_kernel_deadline:new(State#state.resolution_timeout),
+                {ok, Pid} ?= es_kernel_aggregate_sup:ensure(Instance, Target, Options, Deadline),
+                Monitor = monitor(process, Pid, [{tag, {aggregate_down, Target}}]),
+                {ok, Pid, State#state{pids = Pids#{Target => {Pid, Monitor}}}}
+            end
+    end.
+
+forward(Instance, Target, Pid, Envelope, From, #state{requests = Requests} = State) ->
+    %% Replay can take arbitrarily long. Do not forward on observed closure.
+    case open(Instance) of
+        ok ->
             Pending = gen_server:send_request(Pid, Envelope, {From, Target}, Requests),
-            {noreply, NewState#state{requests = Pending}};
+            {noreply, State#state{requests = Pending}};
         {error, Reason} ->
             {reply, {failed, {resolution_failed, Reason}}, State}
     end.
 
--spec handle_cast(term(), state()) -> {noreply, state()}.
 handle_cast(_Msg, State) ->
     {noreply, State}.
 
--spec terminate(Reason, State) -> ok when
-    Reason :: term(),
-    State :: state().
-terminate(_Reason, _State) ->
-    ok.
-
--spec handle_info(term(), state()) -> {noreply, state()}.
-handle_info({{aggregate_down, Target}, _Ref, process, Pid, _Reason}, State) ->
-    {noreply, evict(Target, Pid, State)};
+handle_info({{aggregate_down, Target}, Ref, process, Pid, _Reason}, #state{pids = Pids} = State) ->
+    case Pids of
+        #{Target := {Pid, Ref}} -> {noreply, State#state{pids = maps:remove(Target, Pids)}};
+        #{} -> {noreply, State}
+    end;
 handle_info(Info, #state{requests = Requests} = State) ->
     case gen_server:check_response(Info, Requests, true) of
         {{reply, Result}, {From, _}, Pending} ->
             gen_server:reply(From, Result),
             {noreply, State#state{requests = Pending}};
         {{error, {Reason, Pid}}, {From, Target}, Pending} ->
-            NewState = evict(Target, Pid, State#state{requests = Pending}),
             gen_server:reply(From, {unknown, {transmission, Reason}}),
-            {noreply, NewState};
+            {noreply, evict(Target, Pid, State#state{requests = Pending})};
         _ ->
             {noreply, State}
     end.
 
--spec ensure_aggregate(es_contract_aggregate:identity(), state()) ->
-    {ok, pid(), state()} | {error, term()}.
-ensure_aggregate(
-    {AggregateType, AggId} = Target,
-    #state{store = StoreContext, pids = Pids, opts = Opts} = State
-) ->
-    case Pids of
-        #{Target := Pid} ->
-            {ok, Pid, State};
-        #{} ->
-            case
-                es_kernel_aggregate_sup:start_aggregate(AggregateType, AggId, StoreContext, Opts)
-            of
-                {ok, Pid} ->
-                    erlang:monitor(process, Pid, [{tag, {aggregate_down, Target}}]),
-                    {ok, Pid, State#state{pids = Pids#{Target => Pid}}};
-                {error, Reason} ->
-                    {error, Reason}
-            end
-    end.
-
--spec evict(es_contract_aggregate:identity(), pid(), state()) -> state().
 evict(Target, Pid, #state{pids = Pids} = State) ->
     case Pids of
-        #{Target := Pid} -> State#state{pids = maps:remove(Target, Pids)};
-        #{} -> State
+        #{Target := {Pid, Ref}} ->
+            demonitor(Ref, [flush]),
+            State#state{pids = maps:remove(Target, Pids)};
+        #{} ->
+            State
     end.

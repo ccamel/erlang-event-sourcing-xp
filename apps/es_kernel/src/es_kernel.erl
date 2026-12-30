@@ -33,4 +33,12 @@ does not. Never change the ID when retrying the same intent.
 """.
 -spec dispatch(es_contract_command_envelope:t()) -> es_contract_command_outcome:t().
 dispatch(Envelope) ->
-    es_kernel_mgr_aggregate:dispatch(es_kernel_mgr_aggregate, Envelope).
+    case es_contract_command_envelope:validate(Envelope) of
+        ok ->
+            case es_kernel_instance:current() of
+                {ok, Instance} -> es_kernel_mgr_aggregate:dispatch(Instance, Envelope);
+                {error, Reason} -> {failed, Reason}
+            end;
+        {error, Reason} ->
+            {failed, {invalid_command_envelope, Reason}}
+    end.

@@ -1,7 +1,9 @@
 {application, es_kernel, [
     {description, "Kernel application for event sourcing implementation in Erlang"},
     {vsn, "0.1.0"},
-    {registered, [es_kernel_sup, es_kernel_aggregate_sup, es_kernel_mgr_aggregate]},
+    {registered, [
+        es_kernel_sup, es_kernel_aggregate_sup, es_kernel_resolution_sup, es_kernel_mgr_aggregate
+    ]},
     {mod, {es_kernel_app, []}},
     {applications, [kernel, stdlib, es_contract]},
     {env, [
@@ -9,6 +11,11 @@
         {snapshot_interval, 0}
     ]},
     {modules, [
+        es_kernel_config,
+        es_kernel_deadline,
+        es_kernel_instance,
+        es_kernel_recovery,
+        es_kernel_resolution_sup,
         es_kernel_registry,
         es_kernel_store,
         es_kernel_domain,

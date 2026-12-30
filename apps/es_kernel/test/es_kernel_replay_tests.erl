@@ -1,13 +1,16 @@
 -module(es_kernel_replay_tests).
 -behaviour(es_contract_aggregate).
+-behaviour(es_contract_event_store).
+-behaviour(es_contract_snapshot_store).
 
 -include_lib("eunit/include/eunit.hrl").
 
 -export([init/0, snapshot_version/0, handle_command/2, apply_event/2]).
--export([head/1, load_latest/2, read_stream/3, command_committed/2]).
+-export([head/1, global_head/0, read_stream/3, read_all/2, command_committed/2, append/3]).
+-export([load_latest/2, store/1]).
 
 replay_test_() ->
-    {foreach, fun setup/0, fun(_) -> es_store_ets:stop() end, [
+    {foreach, fun setup/0, fun teardown/1, [
         {"full replay and compatible snapshots cover the same history", fun suffixes/0},
         {"a failed replay never installs a partial prefix", fun replay_failures/0},
         {"membership failures precede preconditions and decisions", fun lookup_failure/0},
@@ -16,14 +19,17 @@ replay_test_() ->
 
 setup() ->
     ok = es_kernel_registry:register(?MODULE, #{domain => #{runtime => erlang, module => ?MODULE}}),
-    ok = es_store_ets:start().
+    ok = es_store_ets:start(),
+    es_kernel_fixture:start(es_kernel_store:new(?MODULE, ?MODULE), #{}).
+
+teardown(Cleanup) ->
+    ok = es_kernel_fixture:stop(Cleanup),
+    ok = es_store_ets:stop().
 
 stream(Fault) -> {?MODULE, {self(), make_ref(), Fault}}.
 
-start({?MODULE, Id}) ->
-    gen_server:start(
-        es_kernel_aggregate, {?MODULE, Id, es_kernel_store:new(?MODULE, ?MODULE), #{}}, []
-    ).
+start(Stream) ->
+    es_kernel_fixture:worker(Stream, #{}).
 
 check(Stream, Total) ->
     es_contract_command_envelope:new(Stream, es_contract_command:new(check, 1, Total)).
@@ -125,7 +131,7 @@ lookup_failure() ->
         gen_server:stop(Worker)
     end.
 
-%% The worker sends these observations before its synchronous startup/command reply.
+%% Replay observations precede readiness; command observations precede the reply.
 observe(Operation) -> get(observer) ! {?MODULE, Operation}.
 
 observations() ->
@@ -142,7 +148,16 @@ head({_, {Observer, _, Fault}} = Stream) ->
         _ -> es_store_ets:head(Stream)
     end.
 
-load_latest(Stream, Bound) ->
+global_head() -> es_store_ets:global_head().
+
+read_all(Range, Limit) -> es_store_ets:read_all(Range, Limit).
+
+append(Stream, Revision, Batch) -> es_store_ets:append(Stream, Revision, Batch).
+
+store(Snapshot) -> es_store_ets:store(Snapshot).
+
+load_latest({_, {Observer, _, _}} = Stream, Bound) ->
+    put(observer, Observer),
     observe({snapshot, Bound}),
     es_store_ets:load_latest(Stream, Bound).
 

@@ -10,7 +10,16 @@
 -export([start/2, stop/1]).
 
 start(_StartType, _StartArgs) ->
-    Stores = lists:usort(maps:values(es_kernel_app:get_store_context())),
+    maybe
+        {ok, Instance} ?= es_kernel_instance:current(),
+        start(es_kernel_instance:store(Instance))
+    end.
+
+stop(_State) ->
+    ok.
+
+start(Store) ->
+    Stores = lists:usort(maps:values(Store)),
     {ok, _} = application:ensure_all_started(Stores),
     ok = es_kernel_registry:register(
         bank_account, #{domain => #{runtime => erlang, module => bank_account_aggregate}}
@@ -40,9 +49,4 @@ start(_StartType, _StartArgs) ->
             ok
     end,
 
-    es_xp_sup:start_link().
-
-stop(_State) ->
-    ok.
-
-%% internal functions
+    es_xp_sup:start_link(Store).
