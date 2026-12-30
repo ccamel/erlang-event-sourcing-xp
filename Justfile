@@ -6,6 +6,22 @@ default:
 compile:
     rebar3 compile
 
+# Characterize an Event Store (see bench-list).
+bench-store backend scenario="all" profile="standard":
+    @just _bench {{quote(backend)}} {{quote(scenario)}} {{quote(profile)}}
+
+# Characterize all Event Stores.
+bench-store-all profile="standard":
+    @just _bench all all {{quote(profile)}}
+
+# List backends, scenarios and execution profiles.
+bench-list:
+    @just _bench list
+
+_bench action scenario="" profile="":
+    @rebar3 as bench compile
+    @erl -noshell -pa _build/bench/lib/*/ebin _build/bench/extras/bench -s bench_cli main -extra {{quote(action)}} {{if scenario == "" { "" } else { quote(scenario) + " " + quote(profile) }}}
+
 # Build the production Docker image.
 docker-build:
     docker build --tag es-xp:local .
