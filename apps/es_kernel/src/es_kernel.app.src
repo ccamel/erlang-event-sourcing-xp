@@ -23,6 +23,7 @@
         es_kernel_shutdown,
         es_kernel_snapshot,
         es_kernel_snapshot_tasks,
+        es_kernel_notification,
         es_kernel_resolution_sup,
         es_kernel_resolution,
         es_kernel_registry,

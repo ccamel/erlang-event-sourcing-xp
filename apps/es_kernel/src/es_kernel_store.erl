@@ -11,7 +11,6 @@ backend, and can continue, halt successfully or report an error.
 -export([fold/5, fold_all/4, store_snapshot/2, load_snapshot/3]).
 -export_type([t/0, step/2, folder/3, fold_error/1, fold_result/2]).
 
--define(PROJECTION_PG_SCOPE, es_projection_pg).
 -define(PAGE_SIZE, 256).
 
 -type t() :: #{event_store := module(), snapshot_store => module()}.
@@ -44,22 +43,13 @@ monitor_journal(#{event_store := Module}) ->
     es_contract_event_envelope:t()
 ]) ->
     {ok, es_contract_aggregate:revision()} | {error, es_contract_event_store:append_error()}.
-append(#{event_store := Module} = Store, Stream, Revision, Events) ->
+append(#{event_store := Module}, Stream, Revision, Events) ->
     case Module:append(Stream, Revision, Events) of
         {ok, _} = Result when Events =/= [] ->
-            notify_projections(Store),
+            ok = es_kernel_notification:notify(Module),
             Result;
         Result ->
             Result
-    end.
-
-notify_projections(Store) ->
-    case erlang:whereis(?PROJECTION_PG_SCOPE) of
-        undefined ->
-            ok;
-        _Pid ->
-            Members = pg:get_members(?PROJECTION_PG_SCOPE, {es_projection_wakeup, Store}),
-            lists:foreach(fun(Pid) -> Pid ! events_appended end, Members)
     end.
 
 -spec command_committed(t(), es_contract_stream:id(), es_contract_command_envelope:id()) ->

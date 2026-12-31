@@ -5,10 +5,10 @@ Projection runtime built on the global event log.
 
 `run_once/3` is an independent fold that returns its projection state and never
 reads or writes checkpoints. `start/3` and `start_link/3` run fail-fast,
-at-least-once continuous consumers. When the projection application's `pg`
-service is running, they wake immediately after successful kernel-store appends;
-polling remains the recovery path for missed notifications and direct backend
-writes. A continuous consumer requires a checkpoint store configured in its
+at-least-once continuous consumers. A successful nonempty kernel-store append
+can wake them early. They also poll independently for missed notifications,
+direct backend writes and publications whose acknowledgements were lost.
+A continuous consumer requires a checkpoint store configured in its
 options or the `es_projection` application environment.
 
 Each run or catch-up scans only through the global head observed at its start.
@@ -44,8 +44,7 @@ Continuous consumers stop with the same reason without checkpointing the event.
 
 -define(DEFAULT_START_POSITION, 0).
 -define(DEFAULT_POLL_INTERVAL, 200).
--define(PROJECTION_PG_SCOPE, es_projection_pg).
--define(PG_RETRY_INTERVAL, 100).
+-define(SUBSCRIPTION_RETRY_INTERVAL, 100).
 
 -record(state, {
     store_context :: es_kernel_store:t(),
@@ -56,7 +55,7 @@ Continuous consumers stop with the same reason without checkpointing the event.
     next_position :: es_contract_event_store:position(),
     last_position :: es_contract_event_store:position() | undefined,
     poll_interval :: pos_integer(),
-    pg_monitor = undefined :: reference() | undefined
+    notification_monitor = undefined :: reference() | undefined
 }).
 
 -opaque state() :: #state{}.
@@ -100,7 +99,7 @@ run_once(StoreContext, ProjectionModule, Options) ->
 -doc """
 Starts a managed, persistent projection runner.
 
-A managed runner is woken after successful appends through `es_kernel_store`.
+A managed runner polls and may wake early after appends through `es_kernel_store`.
 A checkpoint store must be configured with `checkpoint_store` in `Options` or
 the `es_projection` application environment. Otherwise this returns
 `{error, checkpoint_store_not_configured}`.
@@ -123,8 +122,8 @@ lookup(ProjectionName) ->
 -doc """
 Starts a linked, persistent projection runner.
 
-When the projection application's `pg` service is running, the runner is woken
-after successful appends through `es_kernel_store`. A checkpoint store must be
+The runner polls and may wake early after appends through `es_kernel_store`
+when the notification service is running. A checkpoint store must be
 configured with `checkpoint_store` in `Options` or the `es_projection`
 application environment. Otherwise this returns
 `{error, checkpoint_store_not_configured}`.
@@ -196,49 +195,27 @@ handle_info({journal_down, _, process, _, _}, State) ->
     {stop, normal, State};
 handle_info(tick, State) ->
     catch_up_and_continue(State, true);
-handle_info(events_appended, State) ->
+handle_info(events_available, State) ->
     catch_up_and_continue(State, false);
-handle_info(retry_pg_subscription, #state{pg_monitor = undefined} = State) ->
+handle_info(retry_subscription, #state{notification_monitor = undefined} = State) ->
     {noreply, subscribe_to_appends(State)};
-handle_info(retry_pg_subscription, State) ->
-    {noreply, State};
 handle_info(
     {'DOWN', MonitorRef, process, _Pid, _Reason},
-    #state{pg_monitor = MonitorRef} = State
+    #state{notification_monitor = MonitorRef} = State
 ) ->
-    schedule_pg_retry(),
-    {noreply, State#state{pg_monitor = undefined}};
+    {noreply, subscribe_to_appends(State#state{notification_monitor = undefined})};
 handle_info(_Info, State) ->
     {noreply, State}.
 
 -spec subscribe_to_appends(state()) -> state().
-subscribe_to_appends(#state{store_context = StoreContext} = State) ->
-    case erlang:whereis(?PROJECTION_PG_SCOPE) of
-        undefined ->
-            schedule_pg_retry(),
-            State;
-        Pid ->
-            MonitorRef = erlang:monitor(process, Pid),
-            try
-                pg:join(
-                    ?PROJECTION_PG_SCOPE,
-                    {es_projection_wakeup, StoreContext},
-                    self()
-                )
-            of
-                ok ->
-                    State#state{pg_monitor = MonitorRef}
-            catch
-                _:_ ->
-                    _ = erlang:demonitor(MonitorRef, [flush]),
-                    schedule_pg_retry(),
-                    State
-            end
+subscribe_to_appends(#state{store_context = #{event_store := Source}} = State) ->
+    case es_kernel_notification:subscribe(Source) of
+        {ok, Ref} ->
+            State#state{notification_monitor = Ref};
+        {error, unavailable} ->
+            _ = erlang:send_after(?SUBSCRIPTION_RETRY_INTERVAL, self(), retry_subscription),
+            State
     end.
-
--spec schedule_pg_retry() -> reference().
-schedule_pg_retry() ->
-    erlang:send_after(?PG_RETRY_INTERVAL, self(), retry_pg_subscription).
 
 -spec catch_up_and_continue(state(), boolean()) ->
     {noreply, state()} | {stop, term(), state()}.
@@ -262,8 +239,10 @@ catch_up_and_continue(State, SchedulePoll) ->
             {stop, Reason, State}
     end.
 -spec terminate(term(), state()) -> ok.
-terminate(_Reason, _State) ->
-    ok.
+terminate(_Reason, #state{notification_monitor = undefined}) ->
+    ok;
+terminate(_Reason, #state{store_context = #{event_store := Source}}) ->
+    es_kernel_notification:unsubscribe(Source).
 
 -spec code_change(term(), state(), term()) -> {ok, state()}.
 code_change(_OldVsn, State, _Extra) ->

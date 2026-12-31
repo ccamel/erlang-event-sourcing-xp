@@ -4,17 +4,15 @@
 
 -define(STORE, es_kernel_store:new(es_store_ets, es_store_ets)).
 -define(STREAM_A, {?MODULE, <<"account-A">>}).
--define(PROJECTION_PG_SCOPE, es_projection_pg).
 
 suite_test_() ->
     Tests = [
         {"managed_runner_can_be_started_and_stopped",
             fun managed_runner_can_be_started_and_stopped/0},
         {"managed_runner_wakes_on_append", fun managed_runner_wakes_on_append/0},
-        {"managed_runner_recovers_after_pg_restart",
-            fun managed_runner_recovers_after_pg_restart/0},
-        {"projection_scope_isolated_from_default_pg",
-            fun projection_scope_isolated_from_default_pg/0},
+        {"managed_runner_recovers_after_scope_restart",
+            fun managed_runner_recovers_after_scope_restart/0},
+        {"notification scope is independent of the default scope", fun scope_isolation/0},
         {"managed_runner_start_is_idempotent", fun managed_runner_start_is_idempotent/0},
         {"managed_runner_ignores_stale_subscription_messages",
             fun managed_runner_ignores_stale_subscription_messages/0},
@@ -23,21 +21,14 @@ suite_test_() ->
     {foreach, fun setup/0, fun teardown/1, Tests}.
 
 setup() ->
-    {DefaultPg, OwnsDefaultPg} = ensure_default_pg(),
     ok = es_kernel_registry:register(?MODULE, #{}),
     {ok, Started} = application:ensure_all_started([es_store_ets, es_kernel, es_projection]),
-    {DefaultPg, OwnsDefaultPg, Started}.
+    Started.
 
-teardown({DefaultPg, OwnsDefaultPg, Started}) ->
+teardown(Started) ->
     _ = es_projection:stop(collect_projection),
     _ = es_projection:stop(failing_projection),
     lists:foreach(fun application:stop/1, lists:reverse(Started)),
-    case OwnsDefaultPg andalso is_process_alive(DefaultPg) of
-        true ->
-            gen_server:stop(DefaultPg);
-        false ->
-            ok
-    end,
     ok.
 
 managed_runner_can_be_started_and_stopped() ->
@@ -57,20 +48,23 @@ managed_runner_wakes_on_append() ->
     FirstEvent = es_projection_fixture:event(?STREAM_A, 1, created),
     SecondEvent = es_projection_fixture:event(?STREAM_A, 2, updated),
     ?assertEqual({ok, 1}, es_kernel_store:append(?STORE, ?STREAM_A, 0, [FirstEvent])),
-    {ok, _Pid} = es_projection:start(
+    {ok, Pid} = es_projection:start(
         ?STORE,
         es_projection_collect,
         #{checkpoint_store => es_projection_checkpoint_ets, poll_interval => 60000}
     ),
     try
-        wait_for_checkpoint(collect_projection, 0, 20),
-        ?assertEqual({ok, 2}, es_kernel_store:append(?STORE, ?STREAM_A, 1, [SecondEvent])),
-        wait_for_checkpoint(collect_projection, 1, 20)
+        assert_checkpoint(Pid, 0),
+        WithoutSnapshots = es_kernel_store:new(es_store_ets),
+        ?assertEqual(
+            {ok, 2}, es_kernel_store:append(WithoutSnapshots, ?STREAM_A, 1, [SecondEvent])
+        ),
+        assert_checkpoint(Pid, 1)
     after
         es_projection:stop(collect_projection)
     end.
 
-managed_runner_recovers_after_pg_restart() ->
+managed_runner_recovers_after_scope_restart() ->
     FirstEvent = es_projection_fixture:event(?STREAM_A, 1, created),
     SecondEvent = es_projection_fixture:event(?STREAM_A, 2, updated),
     ?assertEqual({ok, 1}, es_kernel_store:append(?STORE, ?STREAM_A, 0, [FirstEvent])),
@@ -80,21 +74,27 @@ managed_runner_recovers_after_pg_restart() ->
         #{checkpoint_store => es_projection_checkpoint_ets, poll_interval => 60000}
     ),
     try
-        wait_for_checkpoint(collect_projection, 0, 20),
-        OldPg = erlang:whereis(?PROJECTION_PG_SCOPE),
-        exit(OldPg, kill),
-        wait_for_pg_restart(OldPg, 100),
-        wait_for_pg_member(Pid, 100),
+        assert_checkpoint(Pid, 0),
+        Service = whereis(es_kernel_notification),
+        Ref = monitor(process, Service),
+        ok = gen_server:stop(es_kernel_notification_pg),
+        receive
+            {'DOWN', Ref, process, Service, normal} -> ok
+        after 1000 ->
+            error(service_did_not_stop)
+        end,
+        await_restart(Service),
+        es_projection_fixture:await_subscription(Pid),
         ?assertEqual({ok, 2}, es_kernel_store:append(?STORE, ?STREAM_A, 1, [SecondEvent])),
-        wait_for_checkpoint(collect_projection, 1, 20)
+        assert_checkpoint(Pid, 1)
     after
         es_projection:stop(Pid)
     end.
 
-projection_scope_isolated_from_default_pg() ->
-    ?assert(is_pid(erlang:whereis(pg))),
-    ?assert(is_pid(erlang:whereis(?PROJECTION_PG_SCOPE))),
-    ?assertNotEqual(erlang:whereis(pg), erlang:whereis(?PROJECTION_PG_SCOPE)).
+scope_isolation() ->
+    Scope = whereis(es_kernel_notification_pg),
+    ?assert(is_pid(Scope)),
+    ?assertNotEqual(whereis(pg), Scope).
 
 managed_runner_start_is_idempotent() ->
     {ok, Pid} = es_projection:start(
@@ -119,12 +119,13 @@ managed_runner_ignores_stale_subscription_messages() ->
         #{checkpoint_store => es_projection_checkpoint_ets, poll_interval => 60000}
     ),
     try
-        wait_for_pg_member(Pid, 20),
-        Pid ! retry_pg_subscription,
+        es_projection_fixture:await_subscription(Pid),
+        Pid ! retry_subscription,
         Pid ! unexpected_message,
+        {error, unknown_call} = gen_server:call(Pid, barrier),
         Event = es_projection_fixture:event(?STREAM_A, 1, created),
         ?assertEqual({ok, 1}, es_kernel_store:append(?STORE, ?STREAM_A, 0, [Event])),
-        wait_for_checkpoint(collect_projection, 0, 20)
+        assert_checkpoint(Pid, 0)
     after
         es_projection:stop(Pid)
     end.
@@ -136,65 +137,32 @@ dead_runner_is_removed_from_registry() ->
         }
     ),
     ?assertEqual({ok, Pid}, es_projection:lookup(failing_projection)),
+    Ref = monitor(process, Pid),
     Event = es_projection_fixture:event(?STREAM_A, 1, fail),
     ?assertEqual({ok, 1}, es_kernel_store:append(?STORE, ?STREAM_A, 0, [Event])),
-    wait_until_removed(failing_projection, 20).
+    receive
+        {'DOWN', Ref, process, Pid, {handle_event_failed, 0, boom}} -> ok
+    after 1000 ->
+        error(runner_did_not_stop)
+    end,
+    await_removal(Pid).
 
-wait_until_removed(_ProjectionName, 0) ->
-    ?assert(false);
-wait_until_removed(ProjectionName, AttemptsLeft) ->
-    case es_projection:lookup(ProjectionName) of
-        {error, not_found} ->
-            ok;
-        {ok, _Pid} ->
-            timer:sleep(20),
-            wait_until_removed(ProjectionName, AttemptsLeft - 1)
+%% A monitor in the test can fire before the manager's or supervisor's.
+await_removal(Pid) ->
+    case es_projection:lookup(failing_projection) of
+        {error, not_found} -> ok;
+        {ok, Pid} -> await_removal(Pid)
     end.
 
-wait_for_checkpoint(_ProjectionName, _ExpectedPosition, 0) ->
-    ?assert(false);
-wait_for_checkpoint(ProjectionName, ExpectedPosition, AttemptsLeft) ->
-    case es_projection_checkpoint_ets:load_checkpoint(ProjectionName) of
-        {ok, ExpectedPosition} ->
-            ok;
-        _ ->
-            timer:sleep(20),
-            wait_for_checkpoint(ProjectionName, ExpectedPosition, AttemptsLeft - 1)
+await_restart(Old) ->
+    Children = supervisor:which_children(es_projection_root_sup),
+    case lists:keyfind(es_kernel_notification, 1, Children) of
+        {_, Pid, worker, _} when is_pid(Pid), Pid =/= Old -> ok;
+        _ -> await_restart(Old)
     end.
 
-ensure_default_pg() ->
-    case erlang:whereis(pg) of
-        undefined ->
-            case pg:start_link() of
-                {ok, Pid} ->
-                    unlink(Pid),
-                    {Pid, true};
-                {error, {already_started, Pid}} ->
-                    {Pid, false}
-            end;
-        Pid ->
-            {Pid, false}
-    end.
-
-wait_for_pg_restart(_OldPid, 0) ->
-    ?assert(false);
-wait_for_pg_restart(OldPid, AttemptsLeft) ->
-    case erlang:whereis(?PROJECTION_PG_SCOPE) of
-        NewPid when is_pid(NewPid), NewPid =/= OldPid ->
-            ok;
-        _ ->
-            timer:sleep(10),
-            wait_for_pg_restart(OldPid, AttemptsLeft - 1)
-    end.
-
-wait_for_pg_member(_Pid, 0) ->
-    ?assert(false);
-wait_for_pg_member(Pid, AttemptsLeft) ->
-    Members = pg:get_members(?PROJECTION_PG_SCOPE, {es_projection_wakeup, ?STORE}),
-    case lists:member(Pid, Members) of
-        true ->
-            ok;
-        false ->
-            timer:sleep(10),
-            wait_for_pg_member(Pid, AttemptsLeft - 1)
-    end.
+assert_checkpoint(Pid, Position) ->
+    %% Drain the notification request, then the wake-up sent by that request.
+    _ = sys:get_state(es_kernel_notification),
+    {error, unknown_call} = gen_server:call(Pid, barrier),
+    ?assertEqual({ok, Position}, es_projection_checkpoint_ets:load_checkpoint(collect_projection)).

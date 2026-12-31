@@ -322,11 +322,18 @@ belong to the next scan. `es_projection` exposes two consumption modes:
 - `start/3` and `start_link/3` run fail-fast, continuous consumers. They load
   the last committed global position, resume at its successor (or
   `start_position` when absent), and commit each event position only after
-  `handle_event/3` returns `{ok, NewState}`. Managed runners wake immediately
-  after successful nonempty `es_kernel_store:append/4` calls; polling remains the
-  recovery path for missed notifications and direct backend writes. Positions of
-  filtered events are committed without invoking the callback. Event-store,
+  `handle_event/3` returns `{ok, NewState}`. Positions of filtered events are
+  committed without invoking the callback. Event-store, normalization,
   checkpoint-store, and projection failures stop the runner.
+
+Continuous runners poll independently (`poll_interval`, default 200 ms).
+A confirmed nonempty `es_kernel_store:append/4` can also wake them early.
+`es_kernel_notification` sends `events_available` hints by event store
+module, regardless of snapshot configuration. The projection application
+hosts this optional service. Neither writer nor reader waits for delivery.
+A missed, duplicate or delayed hint never determines progress: the next
+scan reads the journal, including direct writes and commits whose
+acknowledgements were lost.
 
 Continuous runners require a checkpoint store. Configure one per runner or for
 the application:

@@ -2,12 +2,12 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
--export([global_head/0, read_all/2]).
+-export([global_head/0, read_all/2, init/0, name/0, handle_event/3]).
+-export([load_checkpoint/1, store_checkpoint/2]).
 
 -define(STORE, es_kernel_store:new(es_store_ets)).
 -define(STREAM_A, {projection_user, <<"account-A">>}).
 -define(STREAM_B, {projection_order, <<"order-B">>}).
--define(PROJECTION_PG_SCOPE, es_projection_pg).
 
 suite_test_() ->
     Tests = [
@@ -20,6 +20,8 @@ suite_test_() ->
             fun run_once_does_not_checkpoint_filtered_events/0},
         {"normalize_only_selected_events", fun normalize_only_selected_events/0},
         {"failed_upcast_stops_delivery", fun failed_upcast_stops_delivery/0},
+        {"crash before checkpoint replays the applied event", fun crash_before_checkpoint/0},
+        {"disordered signals converge to polling alone", fun disordered_signals/0},
         {"continuous_runner_requires_checkpoint_store",
             fun continuous_runner_requires_checkpoint_store/0},
         {"continuous_runner_rejects_invalid_checkpoint_store",
@@ -48,7 +50,7 @@ suite_test_() ->
             fun ets_checkpoint_start_reports_invalid_table_configuration/0},
         {"journal loss stops a live consumer", fun journal_loss/0},
         {"polling_processes_later_events", fun polling_processes_later_events/0},
-        {"projection_recovers_from_failed_pg_join", fun projection_recovers_from_failed_pg_join/0},
+        {"projection recovers from failed subscription", fun failed_subscription/0},
         {"checkpoint_table_uses_projection_application_env",
             fun checkpoint_table_uses_projection_application_env/0},
         {"named_runner_can_be_stopped_by_name", fun named_runner_can_be_stopped_by_name/0}
@@ -137,8 +139,10 @@ run_after_head(Action) ->
 
 global_head() ->
     Head = es_store_ets:global_head(),
-    Action = get({?MODULE, after_head}),
-    Action(),
+    case get({?MODULE, after_head}) of
+        undefined -> ok;
+        Action -> Action()
+    end,
     Head.
 
 read_all(Range, Limit) ->
@@ -229,7 +233,118 @@ failed_upcast_stops_delivery() ->
     assert_no_delivery(),
     ?assertEqual({ok, 0}, es_projection_checkpoint_ets:load_checkpoint(filtered_projection)),
     ?assertEqual(Failure, runner_failure(es_projection_filtered)),
-    assert_no_delivery().
+    assert_no_delivery(),
+    ?assertEqual({ok, 0}, es_projection_checkpoint_ets:load_checkpoint(filtered_projection)).
+
+crash_before_checkpoint() ->
+    Events = [renamed(1, <<"Ada">>), renamed(2, <<"Grace">>), renamed(3, <<"Mary">>)],
+    {ok, 3} = append_batch(0, Events),
+    ?assertEqual(before_checkpoint, runner_failure(es_projection_filtered, ?MODULE)),
+    ?assertMatch({_, 0}, delivery()),
+    Applied = {_, 1} = delivery(),
+    assert_no_delivery(),
+    ?assertEqual({ok, 0}, es_projection_checkpoint_ets:load_checkpoint(filtered_projection)),
+    {ok, Pid} = es_projection:start_link(
+        ?STORE, es_projection_filtered, #{checkpoint_store => es_projection_checkpoint_ets}
+    ),
+    try
+        ?assertEqual(Applied, delivery()),
+        ?assertMatch({_, 2}, delivery()),
+        assert_checkpoint(Pid, filtered_projection, 2),
+        assert_no_delivery()
+    after
+        es_projection:stop(Pid)
+    end.
+
+%% Crash inside the checkpoint backend, after the handler has returned.
+load_checkpoint(Name) ->
+    es_projection_checkpoint_ets:load_checkpoint(Name).
+
+store_checkpoint(filtered_projection, 1) ->
+    exit(before_checkpoint);
+store_checkpoint(Name, Position) ->
+    es_projection_checkpoint_ets:store_checkpoint(Name, Position).
+
+%% Capture the actual callback state at every delivery, independently of the checkpoint.
+init() -> [].
+
+name() -> observed_projection.
+
+handle_event(
+    #{metadata := #{observer := Observer}, data := #{payload := #{name := Name}}},
+    Position,
+    State
+) ->
+    View = [{Position, Name} | State],
+    Observer ! {applied, self(), View},
+    {ok, View}.
+
+disordered_signals() ->
+    {ok, Service} = es_kernel_notification:start_link(),
+    WithSignals =
+        try
+            %% Intercept the writer's hints. The runner reads the same journal
+            %% through this module so it receives only the hints we forward.
+            {ok, Ref} = es_kernel_notification:subscribe(es_store_ets),
+            Result = observe_view(fun(Pid) ->
+                First = publish(1, <<"Ada">>),
+                Second = publish(2, <<"Grace">>),
+                Pid ! Second,
+                Pid ! Second,
+                Pid ! First,
+                assert_checkpoint(Pid, observed_projection, 1),
+                %% Drop the final signal. There are no further writes.
+                events_available = publish(3, <<"Mary">>)
+            end),
+            demonitor(Ref, [flush]),
+            Result
+        after
+            gen_server:stop(Service)
+        end,
+    ok = es_projection_checkpoint_ets:stop(),
+    ok = es_projection_checkpoint_ets:start(),
+    Polling = observe_view(fun(_Pid) -> ok end),
+    ?assertEqual({[{2, <<"Mary">>}, {1, <<"Grace">>}, {0, <<"Ada">>}], {ok, 2}}, Polling),
+    ?assertEqual(Polling, WithSignals).
+
+publish(Sequence, Name) ->
+    {ok, Sequence} = es_kernel_store:append(?STORE, ?STREAM_A, Sequence - 1, [
+        renamed(Sequence, Name)
+    ]),
+    receive
+        events_available -> events_available
+    after 1000 ->
+        error(missing_signal)
+    end.
+
+observe_view(Schedule) ->
+    {ok, Pid} = es_projection:start_link(
+        es_kernel_store:new(?MODULE),
+        ?MODULE,
+        #{checkpoint_store => es_projection_checkpoint_ets, poll_interval => 20}
+    ),
+    try
+        {error, unknown_call} = gen_server:call(Pid, barrier),
+        Schedule(Pid),
+        [{0, _}] = applied(Pid),
+        [{1, _} | _] = applied(Pid),
+        View = [{2, _} | _] = applied(Pid),
+        {error, unknown_call} = gen_server:call(Pid, barrier),
+        receive
+            {applied, Pid, Unexpected} -> error({extra_delivery, Unexpected})
+        after 0 ->
+            {View, es_projection_checkpoint_ets:load_checkpoint(observed_projection)}
+        end
+    after
+        es_projection:stop(Pid)
+    end.
+
+applied(Pid) ->
+    receive
+        {applied, Pid, View} -> View
+    after 1000 ->
+        error(missing_view_update)
+    end.
 
 renamed(Sequence, Name) ->
     es_projection_fixture:envelope(
@@ -289,13 +404,13 @@ continuous_runner_stops_on_unknown_checkpoint_store() ->
 
 continuous_runner_uses_application_checkpoint_store() ->
     ok = application:set_env(es_projection, checkpoint_store, es_projection_checkpoint_ets),
+    Event = es_projection_fixture:event(?STREAM_A, 1, created),
+    ?assertEqual({ok, 1}, es_kernel_store:append(?STORE, ?STREAM_A, 0, [Event])),
     {ok, Pid} = es_projection:start_link(
         ?STORE, es_projection_collect, #{poll_interval => 20}
     ),
     try
-        Event = es_projection_fixture:event(?STREAM_A, 1, created),
-        ?assertEqual({ok, 1}, es_kernel_store:append(?STORE, ?STREAM_A, 0, [Event])),
-        wait_for_checkpoint(collect_projection, 0, 20)
+        assert_checkpoint(Pid, collect_projection, 0)
     after
         es_projection:stop(Pid),
         ok = application:unset_env(es_projection, checkpoint_store)
@@ -309,7 +424,7 @@ continuous_filtered_events_are_checkpointed() ->
         #{checkpoint_store => es_projection_checkpoint_ets, poll_interval => 20}
     ),
     try
-        wait_for_checkpoint(filtered_projection, 2, 20)
+        assert_checkpoint(Pid, filtered_projection, 2)
     after
         es_projection:stop(Pid)
     end.
@@ -329,10 +444,13 @@ continuous_failure_does_not_advance_checkpoint() ->
     ).
 
 runner_failure(Module) ->
+    runner_failure(Module, es_projection_checkpoint_ets).
+
+runner_failure(Module, CheckpointStore) ->
     Trapping = process_flag(trap_exit, true),
     try
         {ok, Pid} = es_projection:start_link(
-            ?STORE, Module, #{checkpoint_store => es_projection_checkpoint_ets}
+            ?STORE, Module, #{checkpoint_store => CheckpointStore}
         ),
         receive
             {'EXIT', Pid, Reason} -> Reason
@@ -367,7 +485,8 @@ empty_tick_preserves_start_position() ->
          || Sequence <- lists:seq(3, 11)
         ],
         ?assertEqual({ok, 11}, append_batch(2, LaterEvents)),
-        wait_for_checkpoint(failing_projection, 10, 20),
+        Pid ! events_available,
+        assert_checkpoint(Pid, failing_projection, 10),
         ?assert(is_process_alive(Pid))
     after
         case is_process_alive(Pid) of
@@ -432,44 +551,59 @@ ets_checkpoint_start_reports_invalid_table_configuration() ->
     end.
 
 polling_processes_later_events() ->
-    {ok, Pid} = es_projection:start_link(
-        ?STORE,
-        es_projection_collect,
-        #{checkpoint_store => es_projection_checkpoint_ets, poll_interval => 20}
-    ),
+    {ok, Service} = es_kernel_notification:start_link(),
+    ok = sys:suspend(Service),
     try
-        Event = es_projection_fixture:event(?STREAM_A, 1, created),
-        ?assertEqual({ok, 1}, es_kernel_store:append(?STORE, ?STREAM_A, 0, [Event])),
-        wait_for_checkpoint(collect_projection, 0, 20)
+        {ok, Pid} = es_projection:start_link(
+            ?STORE,
+            es_projection_filtered,
+            #{checkpoint_store => es_projection_checkpoint_ets, poll_interval => 20}
+        ),
+        try
+            {error, unknown_call} = gen_server:call(Pid, barrier),
+            {ok, 1} = es_kernel_store:append(?STORE, ?STREAM_A, 0, [renamed(1, <<"Ada">>)]),
+            ?assertMatch({_, 0}, delivery()),
+            assert_checkpoint(Pid, filtered_projection, 0)
+        after
+            es_projection:stop(Pid)
+        end
     after
-        es_projection:stop(Pid)
+        ok = sys:resume(Service),
+        gen_server:stop(Service)
     end.
 
-projection_recovers_from_failed_pg_join() ->
-    ?assertEqual(undefined, erlang:whereis(?PROJECTION_PG_SCOPE)),
-    FailingPg = spawn(fun failing_pg_scope/0),
-    true = erlang:register(?PROJECTION_PG_SCOPE, FailingPg),
+failed_subscription() ->
+    {Failing, Ref} = spawn_monitor(fun() ->
+        receive
+            _ -> exit(unavailable)
+        end
+    end),
+    true = register(es_kernel_notification, Failing),
     {ok, Pid} = es_projection:start_link(
         ?STORE,
         es_projection_collect,
         #{checkpoint_store => es_projection_checkpoint_ets, poll_interval => 60000}
     ),
     try
-        wait_for_scope_stopped(20),
-        {ok, ProjectionPg} = pg:start_link(?PROJECTION_PG_SCOPE),
-        unlink(ProjectionPg),
-        wait_for_pg_member(Pid, 20),
-        Event = es_projection_fixture:event(?STREAM_A, 1, created),
-        ?assertEqual({ok, 1}, es_kernel_store:append(?STORE, ?STREAM_A, 0, [Event])),
-        wait_for_checkpoint(collect_projection, 0, 20)
+        receive
+            {'DOWN', Ref, process, Failing, unavailable} -> ok
+        after 1000 ->
+            error(no_subscription_attempt)
+        end,
+        {ok, Service} = es_kernel_notification:start_link(),
+        try
+            es_projection_fixture:await_subscription(Pid),
+            {error, unknown_call} = gen_server:call(Pid, barrier),
+            Event = es_projection_fixture:event(?STREAM_A, 1, created),
+            ?assertEqual({ok, 1}, es_kernel_store:append(?STORE, ?STREAM_A, 0, [Event])),
+            _ = sys:get_state(Service),
+            assert_checkpoint(Pid, collect_projection, 0)
+        after
+            gen_server:stop(Service)
+        end
     after
         es_projection:stop(Pid),
-        case erlang:whereis(?PROJECTION_PG_SCOPE) of
-            undefined ->
-                ok;
-            ScopeProcess ->
-                exit(ScopeProcess, shutdown)
-        end
+        exit(Failing, kill)
     end.
 
 named_runner_can_be_stopped_by_name() ->
@@ -510,46 +644,9 @@ append_sample_events() ->
     ?assertEqual({ok, 2}, es_kernel_store:append(?STORE, ?STREAM_A, 1, [EventA2])),
     [EventA1, EventB1, EventA2].
 
-wait_for_checkpoint(_ProjectionName, _ExpectedPosition, 0) ->
-    ?assert(false);
-wait_for_checkpoint(ProjectionName, ExpectedPosition, AttemptsLeft) ->
-    case es_projection_checkpoint_ets:load_checkpoint(ProjectionName) of
-        {ok, ExpectedPosition} ->
-            ok;
-        _ ->
-            timer:sleep(20),
-
-            wait_for_checkpoint(ProjectionName, ExpectedPosition, AttemptsLeft - 1)
-    end.
-
-wait_for_pg_member(_Pid, 0) ->
-    ?assert(false);
-wait_for_pg_member(Pid, AttemptsLeft) ->
-    Members = pg:get_members(?PROJECTION_PG_SCOPE, {es_projection_wakeup, ?STORE}),
-    case lists:member(Pid, Members) of
-        true ->
-            ok;
-        false ->
-            timer:sleep(10),
-            wait_for_pg_member(Pid, AttemptsLeft - 1)
-    end.
-
-wait_for_scope_stopped(0) ->
-    ?assert(false);
-wait_for_scope_stopped(AttemptsLeft) ->
-    case erlang:whereis(?PROJECTION_PG_SCOPE) of
-        undefined ->
-            ok;
-        _ ->
-            timer:sleep(10),
-            wait_for_scope_stopped(AttemptsLeft - 1)
-    end.
-
-failing_pg_scope() ->
-    receive
-        {'$gen_call', _From, _Request} ->
-            exit(unavailable)
-    end.
+assert_checkpoint(Pid, ProjectionName, Position) ->
+    {error, unknown_call} = gen_server:call(Pid, barrier),
+    ?assertEqual({ok, Position}, es_projection_checkpoint_ets:load_checkpoint(ProjectionName)).
 
 start_link_result(Options) ->
     Parent = self(),

@@ -2,7 +2,7 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
--export([read_stream/3, read_all/2]).
+-export([append/3, read_stream/3, read_all/2]).
 
 -define(STREAM_A, {user, <<"account-A">>}).
 -define(STREAM_B, {user, <<"account-B">>}).
@@ -13,6 +13,7 @@ suite_test_() ->
     {foreach, fun setup/0, fun teardown/1, [
         fun raw_history_and_bounded_folds/0,
         fun append_errors/0,
+        fun publication_boundary/0,
         fun snapshot_facade/0,
         fun composite_store_supports_mixed_backends/0,
         fun file_journal_validation/0,
@@ -106,6 +107,63 @@ append_errors() ->
         {error, {wrong_expected_revision, 0, 1}}, es_kernel_store:append(Store, ?STREAM_A, 0, [])
     ),
     ?assertEqual({ok, [{0, Event}]}, es_kernel_store:read_all(Store, {0, infinity}, 10)).
+
+publication_boundary() ->
+    ok = es_store_file:start(),
+    Plain = es_kernel_store:new(es_store_file),
+    WithSnapshots = es_kernel_store:new(es_store_file, es_kernel_store_snapshot_stub),
+    First = event(?STREAM_A, 1),
+    Second = event(?STREAM_A, 2),
+    {ok, Service} = es_kernel_notification:start_link(),
+    try
+        {ok, FileRef} = es_kernel_notification:subscribe(es_store_file),
+        {ok, UncertainRef} = es_kernel_notification:subscribe(?MODULE),
+        ok = sys:suspend(Service),
+        ?assertEqual({ok, 1}, es_kernel_store:append(Plain, ?STREAM_A, 0, [First])),
+        ok = sys:resume(Service),
+        await_signal(),
+        ?assertEqual({ok, 2}, es_kernel_store:append(WithSnapshots, ?STREAM_A, 1, [Second])),
+        await_signal(),
+        ?assertEqual({ok, 2}, es_kernel_store:append(Plain, ?STREAM_A, 2, [])),
+        ?assertEqual(
+            {error, command_already_committed}, es_kernel_store:append(Plain, ?STREAM_A, 0, [First])
+        ),
+        ?assertEqual(
+            {error, {invalid_batch, wrong_stream}},
+            es_kernel_store:append(Plain, ?STREAM_B, 0, [First])
+        ),
+        ?assertEqual(
+            {error, {outcome_unknown, lost_ack}},
+            es_kernel_store:append(es_kernel_store:new(?MODULE), ?STREAM_B, 0, [event(?STREAM_B, 1)])
+        ),
+        ?assertEqual({ok, 1}, es_kernel_store:head(Plain, ?STREAM_B)),
+        ok = es_kernel_notification:notify(unrelated_journal),
+        ok = es_kernel_notification:unsubscribe(es_store_file),
+        ?assertEqual({ok, 3}, es_kernel_store:append(Plain, ?STREAM_A, 2, [event(?STREAM_A, 3)])),
+        %% All prior requests from this process have run before the system reply.
+        _ = sys:get_state(Service),
+        receive
+            events_available -> error(unexpected_notification)
+        after 0 ->
+            ok
+        end,
+        demonitor(FileRef, [flush]),
+        demonitor(UncertainRef, [flush])
+    after
+        gen_server:stop(Service)
+    end.
+
+await_signal() ->
+    receive
+        events_available -> ok
+    after 1000 ->
+        error(missing_notification)
+    end.
+
+%% The journal published, but the caller cannot confirm it.
+append(Stream, Revision, Events) ->
+    {ok, _} = es_store_file:append(Stream, Revision, Events),
+    {error, {outcome_unknown, lost_ack}}.
 
 snapshot_facade() ->
     ok = es_store_file:start(),

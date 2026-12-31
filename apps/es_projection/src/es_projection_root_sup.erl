@@ -24,12 +24,12 @@ init([]) ->
     },
     ChildSpecs = [
         #{
-            id => es_projection_pg,
-            start => {pg, start_link, [es_projection_pg]},
+            id => es_kernel_notification,
+            start => {es_kernel_notification, start_link, []},
             restart => permanent,
             shutdown => 5000,
             type => worker,
-            modules => [pg]
+            modules => [es_kernel_notification]
         },
         #{
             id => es_projection_checkpoint_ets,
