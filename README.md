@@ -120,7 +120,7 @@ This project is structured around the core principles of Event Sourcing:
 - Starting a store or runtime does not start `es_kernel`. Configure `event_store` (defaults to `es_store_ets`) and, optionally, `snapshot_store` (unset by default), then start the selected stores and kernel, e.g. `application:ensure_all_started([es_store_ets, es_kernel])`. The `es_xp` host ensures the configured stores are running before starting its projection and HTTP listener.
 - The top-level supervisor (`es_kernel_sup`) starts:
   - `es_kernel_aggregate_sup`: the sole authority for starting workers, one temporary child per aggregate identity. Losing this supervisor ends the entire instance.
-  - `es_kernel_resolution_sup`: supervises the registered command manager. Restarting either of these resolution processes leaves the aggregate workers intact.
+  - `es_kernel_resolution_sup`: supervises the registered manager and temporary discovery tasks. A manager crash stops those tasks and rebuilds the index on demand, without restarting aggregate workers.
 - `es_kernel:dispatch/1` validates the envelope and binds to one open instance. A delayed request cannot execute on a later application start.
 - Independent readers acquire `{ok, Instance} = es_kernel_instance:current()` and use `es_kernel_instance:store(Instance)`. Application environment changes take effect only at the next start.
 
@@ -525,6 +525,7 @@ sequenceDiagram
     actor User
     participant Kernel as es_kernel (API)
     participant AggMgr as es_kernel_mgr_aggregate
+    participant Task as es_kernel_resolution
     participant AggSup as es_kernel_aggregate_sup
     participant Agg as es_kernel_aggregate
     participant Store as Event Store
@@ -533,12 +534,17 @@ sequenceDiagram
     User ->> Kernel: es_kernel:dispatch(Envelope)
     Kernel ->> AggMgr: resolve instance ID and aggregate identity
 
-    alt aggregate not running
-        AggMgr ->> AggSup: locate or start by identity
-        AggSup -->> AggMgr: {ok, Pid}
-        Agg ->> Agg: check parent and admit
-        Agg ->> Store: capture head and replay
-        Agg -->> AggMgr: incarnation
+    opt first cache miss for this identity
+        AggMgr ->> Task: start shared lookup
+        Task ->> AggSup: locate or start by identity
+        AggSup -->> Task: {ok, Pid}
+        opt new worker
+            Agg ->> Agg: check parent and admit
+            Agg ->> Store: capture head and replay
+        end
+        Task ->> Agg: discover
+        Agg -->> Task: incarnation
+        Task -->> AggMgr: resolution result
     end
 
     AggMgr -->> Kernel: incarnation
@@ -741,16 +747,31 @@ A failed save is logged and never affects the committed events.
 The _aggregate manager_ is a [gen_server](https://www.erlang.org/doc/apps/stdlib/gen_server.html) started by `es_kernel_resolution_sup` and registered as `es_kernel_mgr_aggregate`. Its cache is not an ownership registry. After a restart it rediscovers existing workers through the same aggregate supervisor.
 
 It receives only the bound kernel instance ID, aggregate identity and
-interaction deadline. On a cache miss it locates or starts a worker through
+interaction deadline. On a cache miss, callers for the same identity share
+one temporary task. The task locates or starts a worker through
 `es_kernel_aggregate_sup`, then obtains the worker's own incarnation. This
 opaque reference identifies one activation, not just a PID. The manager
 monitors it and evicts retired or terminated activations.
 
 The caller addresses the worker directly. A manager restart cannot interrupt
 an established transmission. Each aggregate processes commands serially;
-concurrent callers have no submission-order guarantee. Different aggregates
-can execute concurrently, although cold discovery and replay still block
-other resolutions.
+concurrent callers have no submission-order guarantee. A blocked replay
+does not prevent resolution of another identity.
+
+Configure these positive integer limits in `es_kernel` before startup:
+
+| Setting | Default | Meaning |
+| --- | ---: | --- |
+| `resolution_timeout` | 5,000 ms | One budget for lookup, activation, replay and discovery, independent of caller deadlines. |
+| `max_pending_resolutions` | 1,024 | Concurrent identities awaiting discovery. A new miss beyond this limit fails with `resolution_capacity_exceeded`. |
+| `max_waiters_per_resolution` | 1,024 | Interested callers per identity, including the first. Further callers fail with `waiter_capacity_exceeded`. |
+
+Cache hits consume neither slot. Callers can join an existing task even
+when all identity slots are taken. These limits bound admitted work, not
+incoming messages. Caller expiry does not cancel shared work or extend its
+budget. Even with no waiters, a successful lookup warms the cache. A
+`resolution_timeout` stops the task, not the worker; a later submission
+can discover that worker without starting a second replay.
 
 Failure to resolve returns `{failed, {resolution_failed, Reason}}` unless the
 caller's own deadline expired. Unexpected worker death after sending without
@@ -773,6 +794,9 @@ flowchart LR
     KernelSup -.->|supervises| AggSup
     KernelSup -.->|supervises| ResolutionSup
     ResolutionSup -.->|supervises| AggMgr
+    ResolutionSup -.->|supervises| Task[es_kernel_resolution]
+    Task -->|locate or start| AggSup
+    Task -->|result| AggMgr
     AggSup -.->|starts| AggOrder
     AggSup -.->|starts| AggUser
     Caller[es_kernel:dispatch] -->|resolve| AggMgr

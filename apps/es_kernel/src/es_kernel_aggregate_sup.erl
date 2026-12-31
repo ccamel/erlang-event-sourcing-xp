@@ -7,7 +7,7 @@ Resolver replacement never transfers ownership.
 
 -behaviour(supervisor).
 
--export([start_link/0, init/1, ensure/4, start_aggregate/3]).
+-export([start_link/0, init/1, start_child/5, start_aggregate/3]).
 
 -spec start_link() -> supervisor:startlink_ret().
 start_link() ->
@@ -17,64 +17,15 @@ start_link() ->
 init([]) ->
     {ok, {#{strategy => one_for_one}, []}}.
 
--doc "Find or start the one supervised worker and wait for successful admission and replay.".
--spec ensure(
-    es_kernel_instance:t(),
+-doc "Request activation from the original authority, preserving an early replay failure.".
+-spec start_child(
+    pid(),
+    es_kernel_instance:id(),
     es_contract_aggregate:identity(),
     es_kernel_aggregate:options(),
     integer()
 ) ->
-    {ok, es_kernel_incarnation:t()} | {error, es_kernel_mgr_aggregate:resolution_error()}.
-ensure(Instance, Identity, Options, Deadline) ->
-    maybe
-        ok ?= available(Instance, Deadline),
-        {ok, Pid} ?= locate(Instance, Identity, Options, Deadline),
-        {ok, Incarnation} ?= discover(Pid, Deadline),
-        ok ?= available(Instance, Deadline),
-        case es_kernel_incarnation:retired(Incarnation) of
-            false ->
-                {ok, Incarnation};
-            true ->
-                case await_exit(Incarnation, Deadline) of
-                    ok -> ensure(Instance, Identity, Options, Deadline);
-                    timeout -> {error, resolution_timeout}
-                end
-        end
-    else
-        gone -> ensure(Instance, Identity, Options, Deadline);
-        {error, _} = Error -> Error
-    end.
-
-available(Instance, Deadline) ->
-    maybe
-        ok ?= es_kernel_instance:check(Instance),
-        false ?= es_kernel_deadline:expired(Deadline),
-        ok
-    else
-        true -> {error, resolution_timeout};
-        {error, _} -> {error, kernel_closing}
-    end.
-
-await_exit(Incarnation, Deadline) ->
-    Ref = es_kernel_incarnation:monitor(Incarnation),
-    receive
-        {'DOWN', Ref, process, _, _} -> ok
-    after es_kernel_deadline:remaining(Deadline) ->
-        demonitor(Ref, [flush]),
-        timeout
-    end.
-
-locate(Instance, Identity, Options, Deadline) ->
-    Sup = es_kernel_instance:aggregate_sup(Instance),
-    try supervisor:which_child(Sup, Identity) of
-        {ok, {Identity, Pid, worker, _}} ->
-            {ok, Pid};
-        {error, not_found} ->
-            start_child(Sup, es_kernel_instance:id(Instance), Identity, Options, Deadline)
-    catch
-        exit:{Reason, {gen_server, call, _}} -> {error, {discovery_failed, Reason}}
-    end.
-
+    {ok, pid()} | {error, es_kernel_mgr_aggregate:resolution_error()}.
 start_child(Sup, InstanceId, Identity, Options, Deadline) ->
     %% A fast replay failure can predate the caller's first monitor. Give the
     %% new child a one-shot return address before it starts its continuations.
@@ -122,18 +73,6 @@ await_activation(Pid, Notify, Deadline) ->
     after es_kernel_deadline:remaining(Deadline) ->
         demonitor(Monitor, [flush]),
         {error, resolution_timeout}
-    end.
-
-discover(Pid, Deadline) ->
-    Request = gen_server:send_request(Pid, discover),
-    case gen_server:receive_response(Request, {abs, Deadline}) of
-        {reply, Incarnation} -> {ok, Incarnation};
-        %% An idle exit may win the race with discovery. No command was sent.
-        {error, {Reason, Pid}} when Reason =:= noproc; Reason =:= normal -> gone;
-        {error, {{activation_failed, _} = Reason, Pid}} -> {error, Reason};
-        {error, {{rehydration_failed, _} = Reason, Pid}} -> {error, Reason};
-        {error, {Reason, Pid}} -> {error, {discovery_failed, Reason}};
-        timeout -> {error, resolution_timeout}
     end.
 
 -doc "Guarded child start. Runs inside the pinned supervisor, never in a relay process.".

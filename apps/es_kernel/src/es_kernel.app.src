@@ -17,6 +17,7 @@
         es_kernel_instance,
         es_kernel_recovery,
         es_kernel_resolution_sup,
+        es_kernel_resolution,
         es_kernel_registry,
         es_kernel_store,
         es_kernel_domain,

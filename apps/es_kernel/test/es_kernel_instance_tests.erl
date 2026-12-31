@@ -197,7 +197,7 @@ late_activation() ->
     {_, {_, _, Counters}} = Id = identity(replay),
     ?assertEqual(
         {error, resolution_timeout},
-        es_kernel_aggregate_sup:ensure(I, Id, #{}, es_kernel_deadline:new(100))
+        es_kernel_resolution:discover(I, Id, #{}, es_kernel_deadline:new(100))
     ),
     Worker = await(replay),
     Worker ! proceed,

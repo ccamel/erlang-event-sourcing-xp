@@ -11,11 +11,7 @@
 -type t() :: #{
     store := es_kernel_store:t(),
     aggregate_options := es_kernel_aggregate:options(),
-    resolution_options := #{
-        resolution_timeout := pos_integer(),
-        max_waiters_per_resolution := pos_integer(),
-        max_pending_resolutions := pos_integer()
-    },
+    resolution_options := es_kernel_mgr_aggregate:resolution_options(),
     dispatch_timeout := 1..?MAX_TIMEOUT,
     drain_timeout := 1..?MAX_TIMEOUT,
     recovery_timeout := 1..?MAX_TIMEOUT
