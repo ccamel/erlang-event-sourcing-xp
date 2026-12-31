@@ -42,6 +42,10 @@ demo-build:
 demo-serve port="4179":
     http-server _build/browser-demo -a 127.0.0.1 -p {{port}} -c-1 -o
 
+# Smoke an existing release and, optionally, a built guest image.
+smoke-packaged release="_build/prod/rel/es_xp" guest_image="":
+    ./demo/smoke-packaged.sh {{quote(release)}} {{if guest_image == "" { "" } else { quote(guest_image) }}}
+
 # Run all EUnit tests.
 test:
     rebar3 eunit

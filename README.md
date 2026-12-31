@@ -930,16 +930,21 @@ The release acceptance run uses OTP 29 and a pinned QuickJS guest:
 export ERL_FLAGS='-enable-feature all'
 ES_POSTGRES_TEST=true rebar3 eunit --cover
 rebar3 as prod release
-./demo/smoke-packaged.sh _build/prod/rel/es_xp
+just smoke-packaged
 ```
 
 The PostgreSQL flag is required: otherwise its test generators are omitted.
 The WASM tests require the QuickJS guest pinned in
 `es_runtime_wasm_qjs_tests`; they download and verify it if absent. The
 packaged smoke starts a separate ETS journal and checks HTTP dispatch and the
-projected balance. Pass a guest-stage image as its second argument to check
-the guest's command, duplicate and projection path too. The browser guest is
-built separately with `just demo-build`.
+projected balance. To also check the guest's command, duplicate and projection
+path, pass a guest-stage image after the release path:
+
+```sh
+just smoke-packaged _build/prod/rel/es_xp <guest-image>
+```
+
+The browser guest is built separately with `just demo-build`.
 
 The acceptance suites exercise these physical failure boundaries:
 
