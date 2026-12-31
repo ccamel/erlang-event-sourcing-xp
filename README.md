@@ -924,6 +924,36 @@ For the PostgreSQL tests set `ES_POSTGRES_TEST=true` and point
 service. Its test role must be able to create isolated test databases and
 terminate its own sessions. Do not run fault injection on a live journal.
 
+The release acceptance run uses OTP 29 and a pinned QuickJS guest:
+
+```sh
+export ERL_FLAGS='-enable-feature all'
+ES_POSTGRES_TEST=true rebar3 eunit --cover
+rebar3 as prod release
+./demo/smoke-packaged.sh _build/prod/rel/es_xp
+```
+
+The PostgreSQL flag is required: otherwise its test generators are omitted.
+The WASM tests require the QuickJS guest pinned in
+`es_runtime_wasm_qjs_tests`; they download and verify it if absent. The
+packaged smoke starts a separate ETS journal and checks HTTP dispatch and the
+projected balance. Pass a guest-stage image as its second argument to check
+the guest's command, duplicate and projection path too. The browser guest is
+built separately with `just demo-build`.
+
+The acceptance suites exercise these physical failure boundaries:
+
+| Backend | Failure schedules |
+| --- | --- |
+| ETS | Writer death before and during insertion and before reply; table and owner loss. |
+| File | Writer and owner death before sync, after sync, around rename and before reply; pending and unresolved rename recovery. |
+| Mnesia | Death before locking, on transaction retry, after the decision and during coordinator recovery; late redo. |
+| PostgreSQL | Borrower and manager death, disconnect before and during commit, lost acknowledgement and blocked snapshot sessions. |
+
+The same event and snapshot contract cases run on all four adapters. The
+assembly matrix also checks replay, duplicate commands and same-VM restart
+with native and QuickJS domains, mixed stores and optional services disabled.
+
 ## Lint
 
 ```sh
