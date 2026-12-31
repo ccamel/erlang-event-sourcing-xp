@@ -11,7 +11,7 @@ Start the resolution subtree with its actual PID, including on every restart.
     {ok, pid(), pid()} | {error, term()}.
 start_link(Id, Config) ->
     maybe
-        {ok, Root} ?= supervisor:start_link({local, ?MODULE}, ?MODULE, []),
+        {ok, Root} ?= supervisor:start_link({local, ?MODULE}, ?MODULE, {Id, Config}),
         {ok, {_, Authority, supervisor, _}} = supervisor:which_child(Root, es_kernel_aggregate_sup),
         Resolution = #{
             id => es_kernel_resolution_sup,
@@ -29,8 +29,9 @@ start_link(Id, Config) ->
         end
     end.
 
--spec init([]) -> {ok, {supervisor:sup_flags(), [supervisor:child_spec()]}}.
-init([]) ->
+-spec init({es_kernel_instance:id(), es_kernel_config:t()}) ->
+    {ok, {supervisor:sup_flags(), [supervisor:child_spec()]}}.
+init({Id, Config}) ->
     Flags = #{
         strategy => one_for_one, auto_shutdown => any_significant, intensity => 10, period => 5
     },
@@ -42,4 +43,15 @@ init([]) ->
         shutdown => infinity,
         type => supervisor
     },
-    {ok, {Flags, [Authority]}}.
+    {ok, {Flags, [Authority | snapshot_tasks(Id, Config)]}}.
+
+snapshot_tasks(Id, #{store := #{snapshot_store := _}, max_snapshot_tasks := Limit}) ->
+    [
+        #{
+            id => es_kernel_snapshot_tasks,
+            start => {es_kernel_snapshot_tasks, start_link, [Id, Limit]},
+            shutdown => brutal_kill
+        }
+    ];
+snapshot_tasks(_, _) ->
+    [].

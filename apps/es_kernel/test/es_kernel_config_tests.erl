@@ -37,7 +37,8 @@ configured_policies_test() ->
         recovery_timeout => 32,
         resolution_timeout => 27,
         max_waiters_per_resolution => 1,
-        max_pending_resolutions => 2
+        max_pending_resolutions => 2,
+        max_snapshot_tasks => 3
     }),
     ?assertMatch(
         #{
@@ -54,7 +55,8 @@ configured_policies_test() ->
             },
             dispatch_timeout := ?MAX_TIMEOUT,
             drain_timeout := 1,
-            recovery_timeout := 32
+            recovery_timeout := 32,
+            max_snapshot_tasks := 3
         },
         Config
     ).
@@ -87,7 +89,7 @@ invalid_values_test_() ->
     Timers = [
         dispatch_timeout, drain_timeout, recovery_timeout, resolution_timeout, snapshot_timeout
     ],
-    Limits = [max_waiters_per_resolution, max_pending_resolutions],
+    Limits = [max_waiters_per_resolution, max_pending_resolutions, max_snapshot_tasks],
     TooLarge = ?MAX_TIMEOUT + 1,
     [
         ?_assertEqual(

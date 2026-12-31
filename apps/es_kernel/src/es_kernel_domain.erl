@@ -8,7 +8,7 @@ The kernel remains responsible for persistence, replay, snapshots, and process
 lifecycle.
 """.
 
--export([init/1, handle_command/3, apply_event/3, snapshot_version/1]).
+-export([init/1, handle_command/3, apply_event/3, has_snapshot_version/1, snapshot_version/1]).
 
 -spec init(es_contract_domain:descriptor()) ->
     es_contract_domain:result(es_contract_aggregate:state()).
@@ -37,15 +37,21 @@ apply_event(#{runtime := erlang, module := Module}, Event, State) ->
 apply_event(#{runtime := Runtime} = Domain, Event, State) ->
     Runtime:apply_event(Domain, Event, State).
 
+-spec has_snapshot_version(es_contract_domain:descriptor()) -> boolean().
+has_snapshot_version(#{runtime := erlang, module := Module}) ->
+    erlang:function_exported(Module, snapshot_version, 0);
+has_snapshot_version(#{runtime := Runtime}) ->
+    erlang:function_exported(Runtime, snapshot_version, 1).
+
 -spec snapshot_version(es_contract_domain:descriptor()) ->
     undefined | es_contract_domain:result(es_contract_snapshot:version()).
-snapshot_version(#{runtime := erlang, module := Module}) ->
-    case erlang:function_exported(Module, snapshot_version, 0) of
-        true -> {ok, Module:snapshot_version()};
-        false -> undefined
-    end;
 snapshot_version(#{runtime := Runtime} = Domain) ->
-    case erlang:function_exported(Runtime, snapshot_version, 1) of
-        true -> Runtime:snapshot_version(Domain);
-        false -> undefined
+    case has_snapshot_version(Domain) of
+        false ->
+            undefined;
+        true when Runtime =:= erlang ->
+            #{module := Module} = Domain,
+            {ok, Module:snapshot_version()};
+        true ->
+            Runtime:snapshot_version(Domain)
     end.

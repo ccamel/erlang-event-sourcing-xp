@@ -102,7 +102,7 @@ rehydrate(#context{identity = Stream, domain = Domain, schema = Schema} = Contex
     ok = es_kernel_store:monitor_journal(Store),
     maybe
         {ok, Head} ?= replay_head(Store, Stream),
-        {ok, Origin} ?= origin(Store, Stream, Head, Domain),
+        {ok, Origin} ?= origin(Context, Head),
         replay(Store, Stream, Domain, Schema, Origin, Head)
     end.
 
@@ -112,35 +112,10 @@ replay_head(Store, Stream) ->
         {error, Reason} -> {error, {head_failed, Reason}}
     end.
 
-origin(Store, Stream, Head, Domain) ->
-    case es_kernel_store:load_snapshot(Store, Stream, Head) of
-        {ok, Snapshot} ->
-            restore(Snapshot, Stream, Head, Domain);
-        not_found ->
-            initial_state(Domain);
-        {error, snapshot_store_not_configured} ->
-            initial_state(Domain);
-        {error, Reason} ->
-            logger:warning("Snapshot read failed for ~p: ~p", [Stream, Reason]),
-            initial_state(Domain)
-    end.
-
-restore(Snapshot, Stream, Head, Domain) ->
-    maybe
-        ok ?= es_contract_snapshot:validate(Snapshot),
-        #{
-            headers := #{stream_id := Stream, revision := K, snapshot_version := Version},
-            data := State
-        } ?= Snapshot,
-        true ?= K =< Head,
-        {ok, Version} ?= es_kernel_domain:snapshot_version(Domain),
-        {ok, #materialization{state = State, revision = K}}
-    else
-        {error, Reason} ->
-            logger:warning("Unusable snapshot for ~p: ~p", [Stream, Reason]),
-            initial_state(Domain);
-        _ ->
-            initial_state(Domain)
+origin(#context{instance = I, identity = Stream, domain = Domain, options = Options}, Head) ->
+    case es_kernel_snapshot:load(I, Domain, Stream, Head, Options) of
+        {ok, {Revision, State}} -> {ok, #materialization{state = State, revision = Revision}};
+        skip -> initial_state(Domain)
     end.
 
 initial_state(Domain) ->
@@ -389,38 +364,14 @@ now_ms(#context{options = #{now_fun := NowFun}}) ->
 
 -spec maybe_save_snapshot(context(), materialization()) -> ok.
 maybe_save_snapshot(
-    #context{options = #{snapshot_interval := Interval}, domain = Domain} = Context,
-    #materialization{revision = Sequence} = Current
-) when Interval > 0, Sequence rem Interval =:= 0 ->
-    case es_kernel_store:has_snapshot_store(store(Context)) of
-        true -> save_snapshot(es_kernel_domain:snapshot_version(Domain), Context, Current);
-        false -> ok
-    end;
+    #context{
+        instance = Instance,
+        identity = Stream,
+        domain = Domain,
+        options = #{snapshot_interval := Interval} = Options
+    },
+    #materialization{revision = Revision, state = State}
+) when Interval > 0, Revision rem Interval =:= 0 ->
+    es_kernel_snapshot:save(Instance, Domain, Stream, {Revision, State}, Options);
 maybe_save_snapshot(_, _) ->
     ok.
-
--spec save_snapshot(Version, context(), materialization()) -> ok when
-    Version :: undefined | es_contract_domain:result(es_contract_snapshot:version()).
-save_snapshot(undefined, _, _) ->
-    ok;
-save_snapshot(
-    {ok, Version},
-    #context{identity = StreamId} = Context,
-    #materialization{state = DomainState, revision = Sequence}
-) ->
-    logger:info("Saving snapshot for ~p at sequence ~p", [StreamId, Sequence]),
-    Snapshot = es_contract_snapshot:new(StreamId, Sequence, Version, now_ms(Context), DomainState),
-    case es_kernel_store:store_snapshot(store(Context), Snapshot) of
-        ok ->
-            ok;
-        {error, Reason} ->
-            logger:warning(
-                "Snapshot save failed for ~p at seq ~p: ~p", [StreamId, Sequence, Reason]
-            )
-    end;
-save_snapshot({error, Failure}, #context{identity = Stream}, Current) ->
-    logger:warning(
-        "No snapshot version for ~p at seq ~p: ~p", [
-            Stream, Current#materialization.revision, Failure
-        ]
-    ).

@@ -12,6 +12,7 @@
     store := es_kernel_store:t(),
     aggregate_options := es_kernel_aggregate:options(),
     resolution_options := es_kernel_mgr_aggregate:resolution_options(),
+    max_snapshot_tasks := pos_integer(),
     dispatch_timeout := 1..?MAX_TIMEOUT,
     drain_timeout := 1..?MAX_TIMEOUT,
     recovery_timeout := 1..?MAX_TIMEOUT
@@ -29,11 +30,12 @@ load() ->
                 resolution_timeout => 5000,
                 max_waiters_per_resolution => 1024,
                 max_pending_resolutions => 1024,
+                max_snapshot_tasks => 16,
                 dispatch_timeout => 5000,
                 drain_timeout => 5000,
                 recovery_timeout => 5000
             }),
-        Keys = [dispatch_timeout, drain_timeout, recovery_timeout],
+        Keys = [dispatch_timeout, drain_timeout, recovery_timeout, max_snapshot_tasks],
         {ok, (maps:with(Keys, Options))#{
             store => Store,
             aggregate_options => Aggregate,
@@ -77,7 +79,9 @@ valid(inactivity_timeout, Value) ->
     Value =:= infinity orelse (is_integer(Value) andalso Value >= 0 andalso Value =< ?MAX_TIMEOUT);
 valid(snapshot_interval, Value) ->
     is_integer(Value) andalso Value >= 0;
-valid(Key, Value) when Key =:= max_waiters_per_resolution; Key =:= max_pending_resolutions ->
+valid(Key, Value) when
+    Key =:= max_waiters_per_resolution; Key =:= max_pending_resolutions; Key =:= max_snapshot_tasks
+->
     is_integer(Value) andalso Value > 0;
 valid(_, Value) ->
     is_integer(Value) andalso Value > 0 andalso Value =< ?MAX_TIMEOUT.

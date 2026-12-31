@@ -120,6 +120,7 @@ This project is structured around the core principles of Event Sourcing:
 - Starting a store or runtime does not start `es_kernel`. Configure `event_store` (defaults to `es_store_ets`) and, optionally, `snapshot_store` (unset by default), then start the selected stores and kernel, e.g. `application:ensure_all_started([es_store_ets, es_kernel])`. The `es_xp` host ensures the configured stores are running before starting its projection and HTTP listener.
 - The top-level supervisor (`es_kernel_sup`) starts:
   - `es_kernel_aggregate_sup`: the sole authority for starting workers, one temporary child per aggregate identity. Losing this supervisor ends the entire instance.
+  - `es_kernel_snapshot_tasks` (only with a snapshot store): admits optional loads and saves without queuing them behind busy tasks.
   - `es_kernel_resolution_sup`: supervises the registered manager and temporary discovery tasks. A manager crash stops those tasks and rebuilds the index on demand, without restarting aggregate workers.
 - `es_kernel:dispatch/1` validates the envelope and binds to one open instance. A delayed request cannot execute on a later application start.
 - Independent readers acquire `{ok, Instance} = es_kernel_instance:current()` and use `es_kernel_instance:store(Instance)`. Application environment changes take effect only at the next start.
@@ -745,7 +746,20 @@ A snapshot is saved when all of these hold:
   `snapshot_version/1` for a runtime module. The QuickJS runtime reads the
   `snapshot_version` key of its descriptor.
 
-A failed save is logged and never affects the committed events.
+Without a snapshot store or version callback, the kernel skips both reads
+and writes. Otherwise each load or save runs outside the aggregate, with a
+single `snapshot_timeout` budget (default 1,000 ms, range 1–4294967295) for
+admission, version lookup, storage and reply. A load checks the version only
+if it finds a candidate. A save checks it before constructing the snapshot.
+
+`max_snapshot_tasks` limits concurrent attempts per kernel (default 16,
+positive integer). When all slots are busy, replay starts from the initial
+state and saves are skipped. A timeout abandons the reply, not necessarily
+the storage operation. A late write cannot replace a newer revision. Errors
+are logged and never change a confirmed command outcome.
+
+Custom adapters must keep mandatory journal and runtime resources available
+even if snapshot work stalls. Leave `snapshot_store` unset if they cannot.
 
 **Configuration:**
 
@@ -753,7 +767,9 @@ A failed save is logged and never affects the committed events.
 % sys.config
 {es_kernel, [
     {snapshot_store, es_store_ets},
-    {snapshot_interval, 10}
+    {snapshot_interval, 10},
+    {snapshot_timeout, 1000},
+    {max_snapshot_tasks, 16}
 ]}
 ```
 
@@ -801,6 +817,7 @@ flowchart LR
     KernelSup([es_kernel_sup]):::supervisor
     AggSup([es_kernel_aggregate_sup]):::supervisor
     ResolutionSup([es_kernel_resolution_sup]):::supervisor
+    Snapshots([es_kernel_snapshot_tasks<br>optional]):::manager
     AggMgr([es_kernel_mgr_aggregate<br>singleton]):::manager
 
     %% Aggregate Instances
@@ -809,6 +826,7 @@ flowchart LR
 
     Kernel --> KernelSup
     KernelSup -.->|supervises| AggSup
+    KernelSup -.->|supervises| Snapshots
     KernelSup -.->|supervises| ResolutionSup
     ResolutionSup -.->|supervises| AggMgr
     ResolutionSup -.->|supervises| Task[es_kernel_resolution]
