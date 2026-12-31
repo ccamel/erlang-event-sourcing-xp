@@ -484,6 +484,14 @@ the same transaction lock as append, then reads the revision in a fresh
 `READ COMMITTED` statement. An abandoned append has therefore either committed
 within that horizon or cannot publish later.
 
+Snapshot queries use a separate pool and schema lock. Allow up to four
+journal connections and 32 snapshot connections per VM, plus operational
+headroom. The snapshot pool retains at most four idle sessions. A query
+still running after its caller leaves occupies a slot until it finishes.
+When all slots are busy the store reports `capacity_exceeded` instead of
+queuing the query. Snapshot statements have a 30-second ceiling or the
+server's shorter timeout.
+
 #### File journal
 
 Start `es_store_file` as an OTP application or call `es_store_file:start/0`.

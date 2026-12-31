@@ -15,6 +15,9 @@ Publication is PostgreSQL's commit, not receipt of its reply. If the borrower
 dies before submission the discarded session cannot commit. After submission
 a successor's locked `head/1` waits for the transaction to resolve and takes
 a fresh READ COMMITTED snapshot, including across connection manager restarts.
+
+Snapshot sessions have their own executor and schema lock. They never borrow
+connections from the journal, even on first use or after a caller dies.
 """.
 
 -include_lib("epgsql/include/epgsql.hrl").
@@ -22,7 +25,8 @@ a fresh READ COMMITTED snapshot, including across connection manager restarts.
 -behaviour(es_contract_event_store).
 -behaviour(es_contract_snapshot_store).
 
--export([start/0, stop/0, start_link/0, append/3, store/1, load_latest/2]).
+-export([start/0, stop/0, start_link/0, start_snapshots_link/0]).
+-export([append/3, store/1, load_latest/2]).
 -export([head/1, global_head/0, command_committed/2, read_stream/3, read_all/2]).
 -export_type([stream_id/0, sequence/0, revision/0, event/0, snapshot/0, position/0]).
 
@@ -73,14 +77,21 @@ start_link() ->
     %% Load structural atoms before the first safe decode on a read-only node.
     {module, es_contract_event_envelope} = code:ensure_loaded(es_contract_event_envelope),
     {module, es_contract_message} = code:ensure_loaded(es_contract_message),
-    {module, es_contract_snapshot} = code:ensure_loaded(es_contract_snapshot),
-    es_store_postgres_pool:start_link(fun connect/1).
+    es_store_postgres_pool:start_link(fun
+        (true) -> epgsql:connect(connection_options());
+        (false) -> connect(fun ensure_event_schema/1)
+    end).
 
-connect(Initialized) ->
+-spec start_snapshots_link() -> gen_server:start_ret().
+start_snapshots_link() ->
+    {module, es_contract_snapshot} = code:ensure_loaded(es_contract_snapshot),
+    es_store_postgres_snapshots:start_link(fun() -> connect(fun ensure_snapshot_schema/1) end).
+
+connect(EnsureSchema) ->
     case epgsql:connect(connection_options()) of
-        {ok, C} when not Initialized ->
+        {ok, C} ->
             case
-                epgsql:with_transaction(C, fun ensure_schema/1, #{
+                epgsql:with_transaction(C, EnsureSchema, #{
                     ensure_committed => true, reraise => false
                 })
             of
@@ -142,7 +153,7 @@ to_string(Value) when is_binary(Value) ->
 to_string(Value) when is_atom(Value) ->
     atom_to_list(Value).
 
-ensure_schema(Connection) ->
+ensure_event_schema(Connection) ->
     %% Serialize concurrent first opens, including CREATE TABLE IF NOT EXISTS.
     lock(Connection),
     execute_statements(Connection, [
@@ -156,13 +167,27 @@ ensure_schema(Connection) ->
         "command_id BYTEA NOT NULL CHECK (octet_length(command_id) = 16), "
         "event BYTEA NOT NULL, "
         "UNIQUE (stream_id, sequence))",
-        %% Reject a pre-envelope table before creating any indexes or snapshot tables.
+        %% Reject a pre-envelope table before creating any indexes.
         ?SELECT_EVENTS "LIMIT 0",
         "CREATE INDEX IF NOT EXISTS es_events_by_command ON es_events (stream_id, command_id)",
         "CREATE INDEX IF NOT EXISTS es_events_type_position_idx "
         "ON es_events (aggregate_type, event_type, position)",
         "CREATE INDEX IF NOT EXISTS es_events_type_recorded_at_position_idx "
-        "ON es_events (aggregate_type, recorded_at, position)",
+        "ON es_events (aggregate_type, recorded_at, position)"
+    ]).
+
+ensure_snapshot_schema(Connection) ->
+    %% Bound orphaned SQL even if the VM goes away. Respect a shorter server
+    %% timeout. This session setting survives the schema transaction's commit.
+    _ = query(
+        Connection,
+        "SELECT set_config('statement_timeout', '30s', false) WHERE "
+        "(SELECT setting FROM pg_settings WHERE name = 'statement_timeout')::int "
+        "NOT BETWEEN 1 AND 30000",
+        []
+    ),
+    [_] = query(Connection, "SELECT pg_advisory_xact_lock(1211474465, 1896208285)", []),
+    execute_statements(Connection, [
         "CREATE TABLE IF NOT EXISTS es_snapshots ("
         "stream_id BYTEA PRIMARY KEY, "
         "sequence BIGINT NOT NULL CHECK (sequence >= 0), "
@@ -463,10 +488,7 @@ store(Snapshot) ->
                 #{headers := #{revision := Revision}} when Revision > ?MAX_BIGINT ->
                     {error, {invalid_snapshot, revision_out_of_range}};
                 _ ->
-                    es_store_postgres_pool:run(fun(C) ->
-                        stable(Snapshot),
-                        store_snapshot(C, Snapshot)
-                    end)
+                    store_snapshot(Snapshot)
             end;
         {error, Reason} ->
             {error, {invalid_snapshot, Reason}}
@@ -475,30 +497,8 @@ store(Snapshot) ->
 -spec load_latest(stream_id(), revision()) ->
     {ok, snapshot()} | not_found | {error, es_contract_snapshot_store:read_error()}.
 load_latest(StreamId, MaxRevision) when is_integer(MaxRevision), MaxRevision >= 0 ->
-    es_store_postgres_pool:run(fun(C) -> load_snapshot(C, StreamId, MaxRevision) end).
-
--spec store_snapshot(pid(), snapshot()) -> ok.
-store_snapshot(
-    Connection, #{headers := #{stream_id := StreamId, revision := Revision}} = Snapshot
-) ->
-    case
-        epgsql:equery(Connection, ?UPSERT_SNAPSHOT_SQL, [
-            stream_key(StreamId), Revision, encode(Snapshot)
-        ])
-    of
-        {ok, _Count} ->
-            ok;
-        {error, Reason} ->
-            throw({storage_failure, Reason})
-    end.
-
-%% The `sequence` column holds the snapshot revision.
--spec load_snapshot(pid(), stream_id(), revision()) ->
-    {ok, snapshot()} | not_found | {error, es_contract_snapshot_store:read_error()}.
-load_snapshot(Connection, StreamId, MaxRevision) ->
-    case
-        epgsql:equery(
-            Connection,
+    try
+        es_store_postgres_snapshots:query(
             "SELECT snapshot FROM es_snapshots WHERE stream_id = $1 AND sequence <= $2",
             [stream_key(StreamId), min(MaxRevision, ?MAX_BIGINT)]
         )
@@ -508,7 +508,24 @@ load_snapshot(Connection, StreamId, MaxRevision) ->
         {ok, _Columns, []} ->
             not_found;
         {error, Reason} ->
-            throw({storage_failure, Reason})
+            {error, {storage_failure, Reason}}
+    catch
+        throw:{storage_failure, _} = Failure -> {error, Failure}
+    end.
+
+store_snapshot(#{headers := #{stream_id := StreamId, revision := Revision}} = Snapshot) ->
+    try
+        stable(Snapshot),
+        es_store_postgres_snapshots:query(?UPSERT_SNAPSHOT_SQL, [
+            stream_key(StreamId), Revision, encode(Snapshot)
+        ])
+    of
+        {ok, _Count} ->
+            ok;
+        {error, Reason} ->
+            {error, {storage_failure, Reason}}
+    catch
+        throw:{storage_failure, _} = Failure -> {error, Failure}
     end.
 
 decode_snapshot(StreamId, MaxRevision, Encoded) ->

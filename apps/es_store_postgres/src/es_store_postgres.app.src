@@ -1,11 +1,15 @@
 {application, es_store_postgres, [
     {description, "PostgreSQL event and snapshot store"},
     {vsn, "0.1.0"},
-    {registered, [es_store_postgres, es_store_postgres_sup]},
+    {registered, [es_store_postgres, es_store_postgres_snapshots, es_store_postgres_sup]},
     {applications, [kernel, stdlib, epgsql, es_contract]},
     {env, []},
     {modules, [
-        es_store_postgres, es_store_postgres_pool, es_store_postgres_app, es_store_postgres_sup
+        es_store_postgres,
+        es_store_postgres_pool,
+        es_store_postgres_snapshots,
+        es_store_postgres_app,
+        es_store_postgres_sup
     ]},
     {mod, {es_store_postgres_app, []}},
     {licenses, ["BSD 3-Clause"]},

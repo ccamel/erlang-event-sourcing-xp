@@ -19,5 +19,13 @@ init([]) ->
                 shutdown => 5000,
                 type => worker,
                 modules => [es_store_postgres_pool]
+            },
+            #{
+                id => es_store_postgres_snapshots,
+                start => {es_store_postgres, start_snapshots_link, []},
+                restart => permanent,
+                shutdown => brutal_kill,
+                type => worker,
+                modules => [es_store_postgres_snapshots]
             }
         ]}}.

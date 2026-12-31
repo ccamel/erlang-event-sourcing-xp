@@ -61,6 +61,19 @@ postgres_snapshot_store_test_() ->
             []
     end.
 
+postgres_snapshot_isolation_test_() ->
+    case os:getenv("ES_POSTGRES_TEST") of
+        "true" ->
+            {foreach, fun() -> setup(unopened) end, fun teardown/1, [
+                {"snapshots work without a journal", fun snapshots_only/0},
+                {"abandoned snapshot opens retain bounded slots", fun blocked_snapshot_opens/0},
+                {"snapshot reads do not delay publication", fun blocked_snapshot_read/0},
+                {"late writes cannot starve or regress history", fun abandoned_snapshot_writes/0}
+            ]};
+        _ ->
+            []
+    end.
+
 corrupt_snapshot(StreamId) ->
     {ok, Connection} = epgsql:connect(test_connection_options()),
     try
@@ -93,13 +106,19 @@ stopped_snapshot_store() ->
 %% The global log must be empty for every case. Never clear a configured
 %% journal: use the CI login to create a distinct disposable database.
 setup() ->
+    setup(journal).
+
+setup(Mode) ->
     Name = "es_test_" ++ binary_to_list(binary:encode_hex(crypto:strong_rand_bytes(12), lowercase)),
     admin("CREATE DATABASE " ++ Name ++ " TEMPLATE template0"),
     configure_store(),
     application:set_env(es_store_postgres, database, Name),
     try
         ok = es_store_postgres:start(),
-        {ok, empty} = es_store_postgres:global_head(),
+        case Mode of
+            journal -> {ok, empty} = es_store_postgres:global_head();
+            unopened -> ok
+        end,
         Name
     catch
         Class:Reason:Stack ->
@@ -443,6 +462,7 @@ stream() -> {postgres_store_test, crypto:strong_rand_bytes(16)}.
 %% cannot run until PostgreSQL actually receives COMMIT.
 -define(GATE, "441,442").
 -define(JOURNAL, "1211474465,1896208284").
+-define(SNAPSHOT_SCHEMA, "1211474465,1896208285").
 
 gate(C, insert) ->
     trigger(C, "BEFORE INSERT ON es_events", "PERFORM pg_advisory_xact_lock(" ?GATE ");");
@@ -611,6 +631,94 @@ check_history(C, S, [#{headers := #{command_id := Id}} | _] = Batch, Expected) -
         end,
     ?assertEqual({ok, Last}, es_store_postgres:global_head()).
 
+snapshots_only() ->
+    observe(fun(C) ->
+        hold(C, ?JOURNAL),
+        S = stream(),
+        Snapshot = es_contract_snapshot:new(S, 1, 1, 0, state),
+        ?assertEqual(ok, es_store_postgres:store(Snapshot)),
+        ?assertEqual({ok, Snapshot}, es_store_postgres:load_latest(S, 1)),
+        ?assertEqual([{null}], sql(C, "SELECT to_regclass('es_events')"))
+    end).
+
+publish_and_recover(C, S) ->
+    Batch = batch(S),
+    ?assertEqual({ok, 2}, es_store_postgres:append(S, 0, Batch)),
+    check_history(C, S, Batch, Batch).
+
+blocked_snapshot_opens() ->
+    observe(fun(C) ->
+        hold(C, ?SNAPSHOT_SCHEMA),
+        S = stream(),
+        Load = fun() -> es_store_postgres:load_latest(S, 2) end,
+        Abandoned = [worker(Load) || _ <- lists:seq(1, 32)],
+        Backends = lists:sort(waiting(C, ?SNAPSHOT_SCHEMA, 32)),
+        lists:foreach(fun kill/1, Abandoned),
+        ?assertEqual({error, {storage_failure, capacity_exceeded}}, Load()),
+        publish_and_recover(C, S),
+        ?assertEqual([{null}], sql(C, "SELECT to_regclass('es_snapshots')")),
+        ?assertEqual(Backends, lists:sort(waiting(C, ?SNAPSHOT_SCHEMA, 32))),
+        unlock(C, ?SNAPSHOT_SCHEMA),
+        [_] = sql(C, "SELECT pg_advisory_xact_lock(" ?SNAPSHOT_SCHEMA ")"),
+        ?assertEqual(not_found, await_capacity(Load, erlang:monotonic_time(millisecond) + 3000)),
+        Snapshot = es_contract_snapshot:new(S, 2, 1, 0, state),
+        ?assertEqual(ok, es_store_postgres:store(Snapshot)),
+        ?assertEqual({ok, Snapshot}, Load())
+    end).
+
+%% The server has released the schema locks but the abandoned queries may
+%% still be completing. Probe for actual admission, not just a free SQL lock.
+await_capacity(Load, Deadline) ->
+    case Load() of
+        {error, {storage_failure, capacity_exceeded}} ->
+            case erlang:monotonic_time(millisecond) < Deadline of
+                true -> await_capacity(Load, Deadline);
+                false -> error(snapshot_capacity_not_recovered)
+            end;
+        Result ->
+            Result
+    end.
+
+blocked_snapshot_read() ->
+    observe(fun(C) ->
+        S = stream(),
+        Snapshot = es_contract_snapshot:new(S, 0, 1, 0, initial),
+        ok = es_store_postgres:store(Snapshot),
+        [] = sql(C, "BEGIN"),
+        [] = sql(C, "LOCK TABLE es_snapshots IN ACCESS EXCLUSIVE MODE"),
+        Reader = worker(fun() -> es_store_postgres:load_latest(S, 2) end),
+        [_] = await_waiters(
+            C,
+            "SELECT pid FROM pg_locks WHERE NOT granted AND relation = 'es_snapshots'::regclass "
+            "AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+            1,
+            erlang:monotonic_time(millisecond) + 3000
+        ),
+        publish_and_recover(C, S),
+        [] = sql(C, "COMMIT"),
+        ?assertEqual({ok, Snapshot}, result(Reader))
+    end).
+
+abandoned_snapshot_writes() ->
+    observe(fun(C) ->
+        S = stream(),
+        not_found = es_store_postgres:load_latest(S, 0),
+        trigger(C, "BEFORE INSERT ON es_snapshots", "PERFORM pg_advisory_xact_lock(" ?GATE ");"),
+        hold(C, ?GATE),
+        Stale = es_contract_snapshot:new(S, 1, 1, 0, stale),
+        Writers = [worker(fun() -> es_store_postgres:store(Stale) end) || _ <- lists:seq(1, 4)],
+        Backends = lists:sort(waiting(C, ?GATE, 4)),
+        lists:foreach(fun kill/1, Writers),
+        publish_and_recover(C, S),
+        Latest = es_contract_snapshot:new(S, 2, 1, 1, latest),
+        ok = es_store_postgres:store(Latest),
+        ?assertEqual(Backends, lists:sort(waiting(C, ?GATE, 4))),
+        unlock(C, ?GATE),
+        %% All earlier waiters release their transaction locks before this one.
+        [_] = sql(C, "SELECT pg_advisory_xact_lock(" ?GATE ")"),
+        ?assertEqual({ok, Latest}, es_store_postgres:load_latest(S, 2))
+    end).
+
 fresh_reads() ->
     observe(fun(C) ->
         S = stream(),
@@ -681,7 +789,8 @@ manager_loss(Phase) ->
             end,
         ?assertMatch({error, {Expected, _}}, result(Writer)),
         unlock(C, ?GATE),
-        [{_, New, worker, _}] = supervisor:which_children(es_store_postgres_sup),
+        Children = supervisor:which_children(es_store_postgres_sup),
+        {es_store_postgres, New, worker, _} = lists:keyfind(es_store_postgres, 1, Children),
         ?assert(is_pid(New) andalso New =/= Manager),
         {ok, H} = es_store_postgres:head(S),
         History =
