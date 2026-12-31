@@ -93,7 +93,7 @@ invalid_config() ->
         application:start(es_kernel)
     ),
     ?assertEqual({ok, I}, es_kernel_instance:lookup()),
-    ?assertEqual(closed, es_kernel_instance:lifecycle(I)),
+    ?assertEqual(retired, es_kernel_instance:lifecycle(I)),
     ?assertEqual(undefined, whereis(es_kernel_sup)),
     ?assertEqual({failed, kernel_unavailable}, es_kernel:dispatch(command(identity(none)))).
 
@@ -212,7 +212,7 @@ succession() ->
     ?assertEqual({error, {already_started, Root}}, es_kernel_app:start(normal, [])),
     ?assertEqual(Old, current()),
     ok = application:stop(es_kernel),
-    ?assertEqual(closed, es_kernel_instance:lifecycle(Old)),
+    ?assertEqual(retired, es_kernel_instance:lifecycle(Old)),
     ok = application:start(es_kernel),
     New = current(),
     ?assertNotEqual(es_kernel_instance:id(Old), es_kernel_instance:id(New)),

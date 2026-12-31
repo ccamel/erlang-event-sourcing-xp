@@ -130,13 +130,22 @@ admitting traffic and keep them available until kernel shutdown finishes.
 Workers must remain linked to their supervisor and must not trap exits,
 including inside callbacks.
 
-Shutdown closes the instance to new bindings and admissions. Before another
-start in the same VM, the kernel waits for the original aggregate supervisor
-to terminate and checks native parentage across the VM for surviving children.
-It observes those processes without killing or adopting them. `recovery_timeout`
-(default 5,000 ms) bounds this proof, not replay. If startup reports
-`execution_authority_unavailable`, wait for the old cohort to terminate and
-retry startup. A failed attempt leaves the old instance closed.
+Orderly shutdown closes the instance to new bindings and admissions, then asks
+all workers to retire after their current work. `drain_timeout` (default
+5,000 ms, range 1–4294967295) covers closure, inventory and retirement, not
+the subsequent OTP tree shutdown. A drain warning distinguishes workers that
+died without confirming retirement from those still pending at the deadline.
+Neither count tells you whether a command committed. If a reply was lost,
+retry the same envelope after restart.
+
+When the original aggregate supervisor and every inventoried worker have
+terminated, the next start can skip the VM scan. Without this proof, startup
+waits for the old supervisor to terminate and checks native parentage across
+the VM for surviving children, without killing or adopting them.
+`recovery_timeout` (default 5,000 ms) bounds this proof, not replay. If startup
+reports `execution_authority_unavailable`, wait for the old cohort to terminate
+and retry. A failed attempt leaves the old instance closed. Even after a fully
+confirmed drain, replay still obtains a safe journal head.
 
 ### Store abstraction
 
