@@ -55,7 +55,7 @@ fmt-check:
     rebar3 fmt --check
 
 # Run all lint checks.
-lint: lint-erlang lint-commits
+lint: lint-erlang lint-commits lint-typos
 
 # Run Erlang linting.
 lint-erlang:
@@ -64,6 +64,10 @@ lint-erlang:
 # Check the latest commit message.
 lint-commits:
     npx --yes --package @commitlint/cli@19.8.1 commitlint --last --verbose
+
+# Check spelling.
+lint-typos:
+    codespell --config .codespellrc
 
 # Run Dialyzer type analysis.
 dialyzer:

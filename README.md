@@ -885,9 +885,10 @@ terminate its own sessions. Do not run fault injection on a live journal.
 ## Lint
 
 ```sh
-just lint          # Erlang and the latest commit message
+just lint          # Erlang, the latest commit message, and spelling
 just lint-erlang   # Erlang only
 just lint-commits  # latest commit message only
+just lint-typos    # spelling only
 just check         # lint, Dialyzer, format checking, and EUnit tests
 ```
 

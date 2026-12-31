@@ -30,6 +30,7 @@
             packages = [
               pkgs.actionlint
               pkgs.bash-language-server
+              pkgs.codespell
               pkgs.corepack_24
               pkgs.deadnix
               pkgs.beam29Packages.erlang
