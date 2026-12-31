@@ -66,7 +66,16 @@ io:format("[4] reject a new command for the same customer's claim~n", []),
 {rejected, <<"already_claimed">>} = Dispatch(claim_discount, Claim),
 
 io:format("[5] wait for passivation, then reject it again after WASM replay~n", []),
-timer:sleep(5500),
+{ok, Instance} = es_kernel_instance:current(),
+Supervisor = es_kernel_instance:aggregate_sup(Instance),
+Identity = {promotion_campaign, CampaignId},
+{ok, {Identity, Worker, worker, _}} = supervisor:which_child(Supervisor, Identity),
+Monitor = monitor(process, Worker),
+receive
+    {'DOWN', Monitor, process, Worker, normal} -> ok
+after 10000 ->
+    error(passivation_timeout)
+end,
 {rejected, <<"already_claimed">>} = Dispatch(claim_discount, Claim),
 
 io:format(" -> QuickJS decided commands and replayed persisted events successfully~n", []),
