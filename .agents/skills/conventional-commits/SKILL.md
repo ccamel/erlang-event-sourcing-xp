@@ -39,6 +39,7 @@ The repository's `commitlint.config.mjs` is the executable authority for permitt
 
 ## Commit boundaries
 
+- Never edit `CHANGELOG.md` manually or add an Unreleased section; the release process owns and generates the changelog.
 - Plan boundaries before implementing a substantial change. Organize each commit around a single independently reviewable intent; prefer small, cohesive commits over implementation milestones.
 - Keep the repository buildable and existing tests passing after each commit whenever possible. Include tests covering introduced behavior in the same commit.
 - Separate unrelated formatting, renaming and mechanical changes. Keep contract changes and their required adaptations together when separating them would break the build.
