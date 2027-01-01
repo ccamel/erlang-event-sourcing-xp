@@ -46,6 +46,10 @@ demo-serve port="4179":
 smoke-packaged release="_build/prod/rel/es_xp" guest_image="":
     ./demo/smoke-packaged.sh {{quote(release)}} {{if guest_image == "" { "" } else { quote(guest_image) }}}
 
+# Run PostgreSQL-backed tests and smoke a production release.
+verify-packaged:
+    ./demo/verify-packaged.sh
+
 # Run all EUnit tests.
 test:
     rebar3 eunit
