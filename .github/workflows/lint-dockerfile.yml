@@ -6,11 +6,13 @@ on:
     paths:
       - '.github/workflows/lint-dockerfile.yml'
       - 'Dockerfile'
+      - 'Justfile'
   pull_request:
     branches: [main]
     paths:
       - '.github/workflows/lint-dockerfile.yml'
       - 'Dockerfile'
+      - 'Justfile'
 
 permissions:
   contents: read
@@ -29,7 +31,14 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Set up just
+        uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
+
+      - name: Install hadolint
+        run: |
+          curl -fsSL https://github.com/hadolint/hadolint/releases/download/v2.12.0/hadolint-Linux-x86_64 -o "$RUNNER_TEMP/hadolint"
+          chmod +x "$RUNNER_TEMP/hadolint"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
       - name: Lint Dockerfile
-        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
-        with:
-          verbose: true
+        run: just lint-dockerfile

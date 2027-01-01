@@ -25,5 +25,26 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Set up just
+        uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
+
       - name: Check commits
-        uses: wagoid/commitlint-github-action@b948419dd99f3fd78a6548d48f94e3df7f6bf3ed # v6
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.event.after }}
+        run: |
+          if [ "$EVENT_NAME" = pull_request ]; then
+            from="$PR_BASE"
+            to="$PR_HEAD"
+          else
+            from="$PUSH_BEFORE"
+            to="$PUSH_AFTER"
+            if [[ "$from" =~ ^0+$ ]]; then
+              from=$(git -c user.name=CI -c user.email=ci@example.invalid \
+                commit-tree "$(git mktree </dev/null)" </dev/null)
+            fi
+          fi
+          just lint-commits "$from" "$to"

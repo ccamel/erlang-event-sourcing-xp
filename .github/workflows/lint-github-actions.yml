@@ -5,11 +5,13 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/*.yml'
+      - 'Justfile'
 
   pull_request:
     branches: [main]
     paths:
       - '.github/workflows/*.yml'
+      - 'Justfile'
 
 permissions:
   contents: read
@@ -25,5 +27,13 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Set up just
+        uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
+
+      - name: Install actionlint
+        run: |
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
       - name: Lint GitHub Actions workflows
-        uses: raven-actions/actionlint@b2c081142d48083ced1b35912160cab58b91b816 # v2.3.0
+        run: just lint-github-actions

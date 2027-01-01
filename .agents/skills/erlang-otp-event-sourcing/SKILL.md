@@ -37,9 +37,9 @@ description: Implements and reviews Erlang/OTP event-sourced aggregates, process
 7. Verify with the project commands supported by the checkout. Run the narrowest relevant checks first, then run formatting, linting, and the full test suite when available:
 
 ```bash
-just fmt-check
-just lint
-just test
+just lint-erlang-format
+just lint-erlang
+just test-erlang
 ```
 
-If `just fmt-check` reports formatting changes, run `just fmt` and repeat the check. Commit verified changes according to the conventional-commits skill.
+If `just lint-erlang-format` reports formatting changes, run `just fmt-erlang` and repeat the check. Commit verified changes according to the conventional-commits skill.

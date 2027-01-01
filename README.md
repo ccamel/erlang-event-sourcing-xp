@@ -905,7 +905,7 @@ just
 ## Build
 
 ```sh
-just compile
+just build-erlang
 ```
 
 ## Docker
@@ -914,7 +914,7 @@ The Docker image builds the OTP 29 production release and runs it as an
 unprivileged user.
 
 ```sh
-just docker-build
+just build-docker
 just docker-up
 ```
 
@@ -954,7 +954,7 @@ Connection settings are supplied through `POSTGRES_DB`, `POSTGRES_USER`, and
 ## Test
 
 ```sh
-just test
+just test-erlang
 ```
 
 For the PostgreSQL tests set `ES_POSTGRES_TEST=true` and point
@@ -966,7 +966,7 @@ The release acceptance run uses OTP 29 and a pinned QuickJS guest:
 
 ```sh
 export ERL_FLAGS='-enable-feature all'
-ES_POSTGRES_TEST=true rebar3 eunit --cover
+ES_POSTGRES_TEST=true just test-erlang-cover
 rebar3 as prod release
 just smoke-packaged
 ```
@@ -982,7 +982,7 @@ path, pass a guest-stage image after the release path:
 just smoke-packaged _build/prod/rel/es_xp <guest-image>
 ```
 
-The browser guest is built separately with `just demo-build`.
+The browser guest is built separately with `just build-demo`.
 
 The acceptance suites exercise these physical failure boundaries:
 
@@ -1000,11 +1000,15 @@ with native and QuickJS domains, mixed stores and optional services disabled.
 ## Lint
 
 ```sh
-just lint          # Erlang, the latest commit message, and spelling
-just lint-erlang   # Erlang only
-just lint-commits  # latest commit message only
-just lint-typos    # spelling only
-just check         # lint, Dialyzer, format checking, and EUnit tests
+just fmt                  # format Erlang, Markdown, and Nix
+just sync-readme          # update the generated README demo
+just lint                 # static checks, without changing files
+just lint-readme          # check the generated README demo
+just lint-commits         # check the latest commit message
+just check                # full local quality gates
 ```
 
-Commit linting requires Node.js and npm; `npx` downloads commitlint on first use.
+`just --list` groups all available recipes by purpose. Formatting recipes modify
+files; lint recipes only check them. Commit linting requires Node.js and npm;
+`npx` downloads commitlint on first use. The full check requires the development
+tools, Nix, and Docker; it starts a disposable PostgreSQL container for tests.

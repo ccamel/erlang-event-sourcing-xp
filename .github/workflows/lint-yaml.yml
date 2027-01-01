@@ -8,6 +8,7 @@ on:
       - '**/*.yml'
       - '**/*.yaml'
       - '.yamllint.yaml'
+      - 'Justfile'
 
   pull_request:
     branches: [main]
@@ -16,6 +17,7 @@ on:
       - '**/*.yml'
       - '**/*.yaml'
       - '.yamllint.yaml'
+      - 'Justfile'
 
 permissions:
   contents: read
@@ -31,5 +33,11 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Set up just
+        uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
+
+      - name: Install yamllint
+        run: pip install yamllint==1.35.1
+
       - name: Lint yaml files
-        uses: ibiqlik/action-yamllint@2576378a8e339169678f9939646ee3ee325e845c # v3.1.1
+        run: just lint-yaml

@@ -36,6 +36,7 @@
               pkgs.beam29Packages.erlang
               pkgs.erlang-language-platform
               pkgs.git
+              pkgs.hadolint
               pkgs.http-server
               pkgs.just
               pkgs.libarchive
@@ -48,6 +49,7 @@
               pkgs.statix
               pkgs.uv
               pkgs.yaml-language-server
+              pkgs.yamllint
             ];
 
             shellHook = ''

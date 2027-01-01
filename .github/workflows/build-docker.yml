@@ -8,6 +8,7 @@ on:
       - '.dockerignore'
       - 'compose.yaml'
       - 'Dockerfile'
+      - 'Justfile'
       - 'apps/**'
       - 'config/**'
       - 'rebar.config'
@@ -19,6 +20,7 @@ on:
       - '.dockerignore'
       - 'compose.yaml'
       - 'Dockerfile'
+      - 'Justfile'
       - 'apps/**'
       - 'config/**'
       - 'rebar.config'
@@ -40,8 +42,11 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Set up just
+        uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
+
       - name: Validate Docker Compose configuration
-        run: docker compose config --quiet
+        run: just check-compose
 
       - name: Build Docker image
-        run: docker build --tag es-xp:ci .
+        run: just build-docker es-xp:ci

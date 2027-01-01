@@ -7,6 +7,7 @@ on:
       - .github/workflows/lint-nix.yml
       - flake.lock
       - flake.nix
+      - Justfile
       - '**/*.nix'
 
   pull_request:
@@ -15,6 +16,7 @@ on:
       - .github/workflows/lint-nix.yml
       - flake.lock
       - flake.nix
+      - Justfile
       - '**/*.nix'
 
 permissions:
@@ -36,30 +38,11 @@ jobs:
       - name: Set up Nix
         uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
 
-      - name: Check flake
-        run: |
-          set -o pipefail
+      - name: Set up just
+        uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
 
-          nix flake check \
-            --all-systems \
-            --show-trace \
-            --print-build-logs \
-            2>&1 | tee /tmp/nix-flake-check.log
+      - name: Check flake and reject warnings
+        run: just check-nix
 
-      - name: Reject Nix warnings
-        run: |
-          if grep -Ei '(^|[^[:alpha:]])warning:' /tmp/nix-flake-check.log; then
-            echo "::error::Nix emitted one or more warnings"
-            exit 1
-          fi
-
-      - name: Check formatting
-        run: |
-          mapfile -t nix_files < <(git ls-files '*.nix')
-          nix develop --command nixfmt --check "${nix_files[@]}"
-
-      - name: Statix
-        run: nix develop --command statix check .
-
-      - name: Deadnix
-        run: nix develop --command deadnix --fail .
+      - name: Lint Nix files
+        run: nix develop --command just lint-nix

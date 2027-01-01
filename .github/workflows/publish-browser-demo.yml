@@ -40,7 +40,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libarchive-tools
       - name: Build playground
-        run: just demo-build
+        run: just build-demo
         env:
           DEMO_BASE_PATH: /${{ github.event.repository.name }}/
       - name: Upload Pages artifact
