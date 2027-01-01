@@ -1,5 +1,164 @@
 # erlang-event-sourcing-xp changelog
 
+## [5.0.0](https://github.com/ccamel/erlang-event-sourcing-xp/compare/v4.0.0...v5.0.0) (2027-01-01)
+
+
+### ⚠ BREAKING CHANGES
+
+* **kernel:** es_kernel_aggregate_sup:ensure/4 is removed. Submit
+commands through es_kernel:dispatch/1,2. Handle resolution_capacity_exceeded
+and waiter_capacity_exceeded as resolution_failed before transmission.
+* **kernel:** dispatch/1 now uses the finite dispatch_timeout policy
+(default 5000 ms). Use dispatch/2 with #{timeout => infinity} to opt out.
+Replace es_kernel_aggregate:execute/2 and manager dispatch calls with
+es_kernel:dispatch/1,2. Worker loss after sending is reported as
+{unknown, {transmission, {worker_down, Reason}}}.
+* **kernel:** replace es_kernel_app environment getters with
+es_kernel_instance:current/0 and es_kernel_instance:store/1. Dispatch
+through es_kernel:dispatch/1 instead of starting workers manually. Set
+inactivity_timeout instead of timeout and restart to apply changes.
+* **kernel:** dispatch/1 and aggregate calls now return one of six
+command outcomes instead of ok or {error, Reason}. Match committed,
+already_committed, accepted_noop, rejected, failed or unknown. Use
+wrong_expected_revision for append conflicts, including over HTTP.
+* **kernel:** Event stores must implement head/1, global_head/0,
+command_committed/2, read_stream/3 and read_all/2 alongside append/3.
+Replace tuple contexts with es_kernel_store:new/1 or new/2. Replace
+backend folds and retrieve_events/3 with page reads or bounded kernel
+fold/5 and fold_all/4 using two-argument reducers and an explicit seed.
+Use validate_batch/3 instead of validate_append/3.
+* **store_file:** give one VM exclusive use of the directory on a local
+filesystem supporting atomic replacement. Stop the host and back up
+existing logs before switching. Use one command ID per nonempty batch;
+logs that reuse an ID in separate batches of a stream are rejected.
+Handle invalid_batch, command_already_committed, wrong_expected_revision
+and outcome_unknown on direct appends.
+* **store_mnesia:** use fresh local ram_copies on one authoritative node.
+Stop the host, back up the old tables and discard derived state before
+switching formats. Call journal operations outside transactions and
+supply one command ID per batch. Direct appends now reject invalid
+batches, duplicate commands and conflicting revisions separately.
+* **store_postgres:** stop the host, back up the database and use a fresh
+journal, snapshots and checkpoints. Existing event tables without
+command_id are rejected. Use one command ID per batch and handle
+invalid_batch, command_already_committed, wrong_expected_revision and
+outcome_unknown on direct PostgreSQL appends.
+* **store_ets:** stop the host and discard the old volatile tables,
+snapshots and checkpoints before starting a fresh journal. Use one
+command ID per batch and handle invalid_batch, command_already_committed
+and wrong_expected_revision on direct ETS appends.
+* **contract:** snapshot envelopes, store callbacks and es_kernel_store snapshot functions
+change (has_snapshot_store/1, store_snapshot/2, load_snapshot/3). snapshot_store no longer
+defaults to es_store_ets; configure it to keep saving snapshots. Snapshots are not read on
+rehydration, and previously stored snapshots are unreadable and must be considered disposable.
+* **contract:** stop the host and back up the journal. Use fresh stores,
+snapshots and checkpoints or convert offline. Old journals are rejected;
+roll back code and data together. Wrap descriptors in #{domain => D}.
+Return accepted or rejected decisions, wrap runtime results in ok or
+error, and replace event_type callbacks with versioned event messages.
+Use es_contract_event_envelope:new/4 for appends and read headers, data
+and metadata separately in projections. Update QuickJS guests to return
+accepted or rejected instead of events or error.
+* **contract:** replace es_contract_command:new/6 with new/3 and wrap
+its result with es_contract_command_envelope:new/2 or new/3 before
+dispatch. Supply an explicit schema version, omit command sequence and
+move tags into metadata. Use headers.command_id and headers.recorded_at
+for event provenance instead of reading them from metadata. Direct
+writers should use es_kernel_store:new_event/6 instead of new_event/8.
+* **contract:** replace es_kernel_registry:domain() with
+es_contract_domain:descriptor() and depend on es_contract directly.
+Starting a store or es_runtime_wasm no longer starts es_kernel. Start
+es_kernel explicitly after the selected adapters.
+* **kernel:** use id for commands and events
+* **kernel:** add command IDs and trace them in event metadata
+
+### Features
+
+* **contract:** make snapshots optional and versioned ([cf34f85](https://github.com/ccamel/erlang-event-sourcing-xp/commit/cf34f85c41b4385cf1d3209b1f67d47523e71377))
+* **contract:** separate versioned commands from delivery envelopes ([8517cf5](https://github.com/ccamel/erlang-event-sourcing-xp/commit/8517cf52bcc7f4feb1c9fac8202f40f782acdf1a))
+* **contract:** version journal events and separate decisions from execution failures ([d5a4e30](https://github.com/ccamel/erlang-event-sourcing-xp/commit/d5a4e30c565c69461644b859a11cd0fe24eabf09))
+* **demo:** add an interactive unkernel desktop ([928356f](https://github.com/ccamel/erlang-event-sourcing-xp/commit/928356ff6bd7c248d4faa0ac6a9d2a6571fdd98f))
+* **kernel:** add command IDs and trace them in event metadata ([d7f9853](https://github.com/ccamel/erlang-event-sourcing-xp/commit/d7f98534dca1972d214ebdbdd300f6340ed3a878))
+* **kernel:** bound snapshot work outside aggregate workers ([0445d57](https://github.com/ccamel/erlang-event-sourcing-xp/commit/0445d577764e582efc293ee0735c35b9089fdc31))
+* **kernel:** confine aggregate execution to one recoverable kernel instance ([a9b811b](https://github.com/ccamel/erlang-event-sourcing-xp/commit/a9b811b549c6075b42fb3887240f3214a8d0428b))
+* **kernel:** deduplicate committed commands on retry ([03e0a2f](https://github.com/ccamel/erlang-event-sourcing-xp/commit/03e0a2f1bc95ecdb47a466b3ae0deae9464e1b74))
+* **kernel:** dispatch commands directly to worker incarnations ([0eaa185](https://github.com/ccamel/erlang-event-sourcing-xp/commit/0eaa185adee3bcd430e39484739ccf6697a9ab71))
+* **kernel:** drain aggregate workers before orderly shutdown ([c396fcc](https://github.com/ccamel/erlang-event-sourcing-xp/commit/c396fccfc14f0e57f857a88220a3f35d89f1835f))
+* **kernel:** isolate and bound shared aggregate resolutions ([e60ba1c](https://github.com/ccamel/erlang-event-sourcing-xp/commit/e60ba1c62596100b7165b703868ce741af0088a6))
+* **kernel:** replay bounded journal pages from compatible snapshots ([93a2fd3](https://github.com/ccamel/erlang-event-sourcing-xp/commit/93a2fd3562d8c48bab7f39df3ab0c99f7306ae86))
+* **kernel:** report command outcomes before materializing committed events ([04b93ba](https://github.com/ccamel/erlang-event-sourcing-xp/commit/04b93baa2663cccbaa4202f857187558d38ec96c))
+* **projection:** decouple journal wake-ups from checkpoint progress ([acb9eb6](https://github.com/ccamel/erlang-event-sourcing-xp/commit/acb9eb6c502da138574acb01c6d09c8e10e9a850))
+* **store_ets:** publish command batches atomically and expose bounded journal reads ([6725745](https://github.com/ccamel/erlang-event-sourcing-xp/commit/6725745a3e0ff74ffed9766c3164a6dc388da9d8))
+* **store_file:** fence journal replacement across caller and owner death ([d3e6ace](https://github.com/ccamel/erlang-event-sourcing-xp/commit/d3e6acecd25f1cf4316172cf392c1a4fcf09f098))
+* **store_mnesia:** recover journal heads from immutable transactional rows ([c0f01b4](https://github.com/ccamel/erlang-event-sourcing-xp/commit/c0f01b478f575fa4a64cd8bbaed8bd2cbbe09dc0))
+* **store_postgres:** bind journal commits to exclusive caller-owned transactions ([6d0283f](https://github.com/ccamel/erlang-event-sourcing-xp/commit/6d0283f6f96b22f2b84f665ea0ee37f6ee858b5f))
+
+
+### Bug Fixes
+
+* **kernel:** avoid blocking dispatch across aggregates ([8fa5674](https://github.com/ccamel/erlang-event-sourcing-xp/commit/8fa5674cb2ce46697eb8682385f8db9b589d4c26))
+* **skills:** align verification and commit instructions ([2c80d38](https://github.com/ccamel/erlang-event-sourcing-xp/commit/2c80d38ee6136e260538b11ed08d6cfa087f38da))
+* **store_postgres:** isolate snapshot sessions from journal transactions ([f0789e4](https://github.com/ccamel/erlang-event-sourcing-xp/commit/f0789e4192eeb9095abed3e8418b4517e5c2f6ba))
+
+
+### Documentation
+
+* **bench:** record the four-backend performance baseline and reproduction commands ([d1e9a79](https://github.com/ccamel/erlang-event-sourcing-xp/commit/d1e9a79e4dae02e20c6dab165deb453f56a177e1))
+* **readme:** add powered by unkernel badge ([d6b0bfc](https://github.com/ccamel/erlang-event-sourcing-xp/commit/d6b0bfc06309d6e70589f5499d905e64cf967064))
+* **README:** clarify snapshot retention ([895d703](https://github.com/ccamel/erlang-event-sourcing-xp/commit/895d703eac2d1a318c4015c646171b6c885d85d2))
+* **readme:** highlight execution guarantees and storage benchmarks ([cfdfe19](https://github.com/ccamel/erlang-event-sourcing-xp/commit/cfdfe1907a746d5b5e9827c9b5d3a5f6efb8c6f1))
+* **readme:** refresh project introduction and live demo description ([d467cd3](https://github.com/ccamel/erlang-event-sourcing-xp/commit/d467cd33db141e209e957905f762bab78e50dc8f))
+
+
+### Refactors
+
+* **contract:** extract shared event sourcing contracts into es_contract ([e54cd8a](https://github.com/ccamel/erlang-event-sourcing-xp/commit/e54cd8ab1f6d44714db1593452ff1f9557649393))
+* **kernel:** use id for commands and events ([c5c3178](https://github.com/ccamel/erlang-event-sourcing-xp/commit/c5c3178e429fc8c6b9970baa08f22dced1e1f656))
+* **project:** resolve Elvis lint violations ([1cd93b2](https://github.com/ccamel/erlang-event-sourcing-xp/commit/1cd93b23f62d0bce1bb8f62e06820e52b5dc8126))
+
+
+### Tests
+
+* **bench:** exercise publication, membership, horizons and bounded replay under contention ([5444297](https://github.com/ccamel/erlang-event-sourcing-xp/commit/5444297c204936a91b2ebfe90a9ef907ed29753d))
+* **bench:** isolate benchmark journals and verify both views against publication replies ([e2b09aa](https://github.com/ccamel/erlang-event-sourcing-xp/commit/e2b09aab053fb8a224d89e1a0791d4cfa61aa627))
+* **bench:** measure synchronized workers with per-outcome latency histograms and VM counters ([76eb1e6](https://github.com/ccamel/erlang-event-sourcing-xp/commit/76eb1e6d88d8800ce0de9f08f77d7da3881a3a82))
+* **demo:** smoke packaged HTTP and guest projection ([65e4bb1](https://github.com/ccamel/erlang-event-sourcing-xp/commit/65e4bb1b9b2e8fc76ce41f3ae2c752f760f078cb))
+* **xp:** verify assembled replay across storage backends ([5095c8a](https://github.com/ccamel/erlang-event-sourcing-xp/commit/5095c8adb4d320e4cbefdef30aec2af9ba4b16fe))
+
+
+### Build System
+
+* **bench:** expose benchmark profiles, scaling summaries and raw JSON through just ([0de2906](https://github.com/ccamel/erlang-event-sourcing-xp/commit/0de2906292d8791d626c830b6219d3f5662e8bb7))
+* **bench:** generate baseline reports with Copilot ([4147981](https://github.com/ccamel/erlang-event-sourcing-xp/commit/41479816ce573119521d3fb4914b0bd91819c657))
+* **commitlint:** define the bench scope and reserve feat for library capabilities ([12c0e03](https://github.com/ccamel/erlang-event-sourcing-xp/commit/12c0e031cd4359ec1557f9c5e2f95fef9e22bd23))
+* **commitlint:** enforce commit conventions ([b4dfab1](https://github.com/ccamel/erlang-event-sourcing-xp/commit/b4dfab11174cbd76f30f1aadd7b9ab38468b3bb2))
+* **demo:** fetch satellite RPM from Fedora mirror ([79005d9](https://github.com/ccamel/erlang-event-sourcing-xp/commit/79005d969bf53ec855e4781554d89469414bdd43))
+* **deps:** bump actions/upload-pages-artifact ([b510baa](https://github.com/ccamel/erlang-event-sourcing-xp/commit/b510baace33e4eb7927a042e775de30f90560cfe))
+* **deps:** bump astral-sh/setup-uv ([8ca11eb](https://github.com/ccamel/erlang-event-sourcing-xp/commit/8ca11ebd888b8d63b87bdeb0724b5f1f39de5791))
+* **deps:** bump codecov/codecov-action ([c8641a7](https://github.com/ccamel/erlang-event-sourcing-xp/commit/c8641a75d4a02f65cc003cf0303d345a4e0d68a0))
+* **deps:** bump docker/login-action ([7c84e21](https://github.com/ccamel/erlang-event-sourcing-xp/commit/7c84e21c79cab00be2c79e20a8436babd4a04d1d))
+* **deps:** bump the github-actions group across 1 directory with 2 updates ([a6d02c2](https://github.com/ccamel/erlang-event-sourcing-xp/commit/a6d02c258977146381769123273ae4966a05db43))
+* **deps:** bump the github-actions group across 1 directory with 2 updates ([792c42f](https://github.com/ccamel/erlang-event-sourcing-xp/commit/792c42f9a07c06005122fd8abd5585005dcf98ab))
+* **just:** add local build and preview recipes for browser demo ([0802d50](https://github.com/ccamel/erlang-event-sourcing-xp/commit/0802d50bed7f1ade507f7096a46158c1d65475f3))
+* **just:** automate packaged verification with PostgreSQL ([9b03f35](https://github.com/ccamel/erlang-event-sourcing-xp/commit/9b03f3501a333f05626f8983025c251bb46c538d))
+* **just:** centralize local and CI quality gates ([d5f47a8](https://github.com/ccamel/erlang-event-sourcing-xp/commit/d5f47a845e504bedb38a28a42002f06ee4822338))
+* **just:** expose packaged smoke test ([28cb844](https://github.com/ccamel/erlang-event-sourcing-xp/commit/28cb844f2463eadacffbd645abf265cde0296dcb))
+* **just:** run commit lint through just ([ac744f2](https://github.com/ccamel/erlang-event-sourcing-xp/commit/ac744f2b7bc90d5b6d039c5614d566f9fcb2498e))
+* **project:** expose commit lint via rebar3 ([53f55ca](https://github.com/ccamel/erlang-event-sourcing-xp/commit/53f55caf050bbd91e1aed07792f6fa8aab5f0a44))
+* **project:** expose spelling checks locally ([d48c0c2](https://github.com/ccamel/erlang-event-sourcing-xp/commit/d48c0c2f7b6073b6410b2cf084cafd4db3ae696f))
+
+
+### Continuous Integration
+
+* **project:** allow intentional typo in codespell ([9bc4681](https://github.com/ccamel/erlang-event-sourcing-xp/commit/9bc468123a435a9617a64d0251c09991e73ef0a8))
+
+
+### Chores
+
+* **release:** reserve changelog updates for release automation ([eb3c62c](https://github.com/ccamel/erlang-event-sourcing-xp/commit/eb3c62c8234a42cd53b2daa49b0e7f55b0175911))
+* **skills:** define commit conventions ([12f62c2](https://github.com/ccamel/erlang-event-sourcing-xp/commit/12f62c251ed9178942b106e8f4f012302ff2b302))
+* **skills:** strengthen event sourcing skill review checklist ([40cb9c0](https://github.com/ccamel/erlang-event-sourcing-xp/commit/40cb9c09f08074cec5c42b27036658ed0142b5b4))
+
 ## [4.0.0](https://github.com/ccamel/erlang-event-sourcing-xp/compare/v3.2.0...v4.0.0) (2026-11-04)
 
 
