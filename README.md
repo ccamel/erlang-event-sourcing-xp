@@ -8,7 +8,7 @@ A real Linux kernel. A real Erlang node. An interactive shell, live OTP logs, an
 
 [![Powered by unkernel](https://img.shields.io/badge/powered%20by-unkernel-4b6bfb?style=for-the-badge)](https://github.com/pithings/unkernel)
 
-[![erlang](https://img.shields.io/badge/Erlang-white.svg?style=for-the-badge&logo=erlang&logoColor=a90533)](https://www.erlang.org/)
+[![erlang](https://img.shields.io/badge/29-blue.svg?style=for-the-badge&logo=erlang&logoColor=a90533&label=Erlang&labelColor=white)](https://www.erlang.org/)
 [![lint-erlang](https://img.shields.io/github/actions/workflow/status/ccamel/erlang-event-sourcing-xp/lint-erlang.yml?label=lint-erlang&style=for-the-badge&logo=github)](https://github.com/ccamel/erlang-event-sourcing-xp/actions/workflows/lint-erlang.yml)
 [![build-erlang](https://img.shields.io/github/actions/workflow/status/ccamel/erlang-event-sourcing-xp/build-erlang.yml?label=build-erlang&style=for-the-badge&logo=github)](https://github.com/ccamel/erlang-event-sourcing-xp/actions/workflows/build-erlang.yml)
 [![test-erlang](https://img.shields.io/github/actions/workflow/status/ccamel/erlang-event-sourcing-xp/test-erlang.yml?label=test-erlang&style=for-the-badge&logo=github)](https://github.com/ccamel/erlang-event-sourcing-xp/actions/workflows/test-erlang.yml)
@@ -30,13 +30,30 @@ This project is an ongoing exploration of that convergence. A playground for arc
 
 ## Features
 
-- **Kernel OTP app** — packaged as an OTP application with a supervision tree (`es_kernel_sup`) that boots a dynamic aggregate supervisor and a singleton aggregate manager. Configure stores via application env, start with `application:ensure_all_started/1`, and dispatch commands through `es_kernel:dispatch/1`.
-- **Aggregate** — a reusable [gen_server](https://www.erlang.org/doc/apps/stdlib/gen_server.html) harness that keeps domain logic pure while delegating event sourcing boilerplate.
-- **Aggregate Manager** — resolves identities to live activations. Callers send commands directly to workers and receive their replies without a relay.
-- **Event Store** — a behaviour-driven abstraction with ETS, file, Mnesia, and PostgreSQL backends; per-stream replay for aggregates; and global-position replay for read-side projections.
-- **Domain runtimes** — native Erlang domains or external runtime modules implementing `es_contract_domain`; the optional `es_runtime_wasm` application executes sandboxed QuickJS/WebAssembly domains.
-- **Snapshots** — optional, versioned checkpoints of committed state. Recovery replays only the events after a compatible checkpoint.
-- **Passivation** — idle aggregates are shut down cleanly and will rehydrate from the store on the next command.
+- **Actor-based aggregates**. Each active aggregate runs in its own
+  Erlang process, with serialized command execution, automatic
+  passivation and on-demand reconstruction.
+- **Versioned domain messages**. Commands and events carry explicit
+  schema versions. Historical events are upcast during replay,
+  independently of their original execution runtime.
+- **Explicit command outcomes**. Distinguish confirmed commits,
+  duplicates, business rejections, technical failures and uncertain
+  execution outcomes.
+- **Persistent command deduplication**. Retrying a productive command
+  with the same identity cannot publish a second batch in its stream.
+- **Atomic event publication**. Optimistic concurrency control,
+  contiguous stream sequences and a stable global publication order.
+- **Bounded replay**. Reconstruct aggregates and advance projections
+  against fixed journal horizons, even during concurrent publication.
+- **Pluggable storage**. ETS, file, Mnesia and PostgreSQL backends
+  share a common contract and conformance suite.
+- **Pluggable domain runtimes**. Execute native Erlang aggregates
+  or sandboxed QuickJS domains through WebAssembly.
+- **Optional snapshots and notifications**. Reduce reconstruction
+  costs and propagation latency without making correctness depend
+  on either optimization.
+- **Reproducible benchmarks**. Explore the performance characteristics
+  of each storage backend under controlled workloads.
 
 ## Let's play
 
@@ -267,14 +284,14 @@ and waiting for the reply. Expiry before sending means `interaction_timeout`.
 After sending, `{unknown, {transmission, timeout}}` means the caller stopped
 waiting, **not** that the worker stopped executing.
 
-| Outcome | Meaning |
-| --- | --- |
-| `{committed, Revision}` | The batch is published. The worker applies it before handling the next command. |
-| `already_committed` | The stream already records this ID. Membership does not give the original revision. |
-| `accepted_noop` | The domain accepted the command without events. |
-| `{rejected, Reason}` | The domain declined the command. |
-| `{failed, Reason}` | This attempt did not publish. An earlier attempt may have committed. |
-| `{unknown, {append, Reason}}` or `{unknown, {transmission, Reason}}` | The store could not confirm publication or the caller lost the reply. |
+| Outcome                                                              | Meaning                                                                             |
+| -------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| `{committed, Revision}`                                              | The batch is published. The worker applies it before handling the next command.     |
+| `already_committed`                                                  | The stream already records this ID. Membership does not give the original revision. |
+| `accepted_noop`                                                      | The domain accepted the command without events.                                     |
+| `{rejected, Reason}`                                                 | The domain declined the command.                                                    |
+| `{failed, Reason}`                                                   | This attempt did not publish. An earlier attempt may have committed.                |
+| `{unknown, {append, Reason}}` or `{unknown, {transmission, Reason}}` | The store could not confirm publication or the caller lost the reply.               |
 
 Retry by resubmitting the original envelope unchanged. Before checking the
 precondition or deciding, the kernel checks `{StreamId, CommandId}` across
@@ -408,13 +425,12 @@ stream, so a bound below it yields `not_found`.
 
 #### Backend roadmap
 
-| Backend                                                                     | Status     | Icon                                                                                                                               | Capabilities | Highlights                                                                                     | Ideal use cases                                                                                   |
-| --------------------------------------------------------------------------- | ---------- | ---------------------------------------------------------------------------------------------------------------------------------- | ------------ | ---------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| [ETS](https://www.erlang.org/doc/apps/stdlib/ets.html)       | ✅ Ready   | <img height="50" src="https://raw.githubusercontent.com/marwin1991/profile-technology-icons/refs/heads/main/icons/erlang.png" alt="ets-logo">     | Events + snapshots | In-memory tables backed by the BEAM VM, blazing-fast reads/writes, zero external dependencies. | Local development, benchmarks, ephemeral environments where latency matters more than durability. |
-| File (pedagogical)                                                          | ✅ Ready   | 📁                                                                                                                                  | Events + snapshots | Plain files (one Erlang term per line) under a configurable root dir, zero dependencies.        | Learning/teaching runs where you want to peek at persisted state without external services.       |
-| [Mnesia](https://www.erlang.org/docs/29/apps/mnesia/mnesia.html) | ✅ Ready   | <img height="50" src="https://raw.githubusercontent.com/marwin1991/profile-technology-icons/refs/heads/main/icons/erlang.png" alt="mnesia-logo">     | Events + snapshots | Single-node, transactional RAM tables with coordinator recovery. | Volatile journals on one authoritative OTP node. |
-| [PostgreSQL](https://www.postgresql.org/)                                   | ✅ Ready   | <img height="50" src="https://raw.githubusercontent.com/marwin1991/profile-technology-icons/refs/heads/main/icons/postgresql.png" alt="postgresql-logo"> | Events + snapshots | Transactional event batches, durable global positions, indexed event metadata, and snapshots encoded as Erlang terms. | Docker deployments and production setups that rely on PostgreSQL.                                |
-| [MongoDB](https://www.mongodb.com/)                                         | 🛠️ Planned | <img height="50" src="https://raw.githubusercontent.com/marwin1991/profile-technology-icons/refs/heads/main/icons/mongodb.png" alt="mongodb-logo">    | Events + snapshots | Flexible document database with built-in replication and sharding.                             | Event streams that benefit from schemaless payload storage or multi-region clusters.              |
+| Backend                                                          | Status   | Icon                                                                                                                                                     | Capabilities       | Highlights                                                                                                            | Ideal use cases                                                                                   |
+| ---------------------------------------------------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------ | --------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| [ETS](https://www.erlang.org/doc/apps/stdlib/ets.html)           | ✅ Ready | <img height="50" src="https://raw.githubusercontent.com/marwin1991/profile-technology-icons/refs/heads/main/icons/erlang.png" alt="ets-logo">            | Events + snapshots | In-memory storage with atomic batch publication and indexed command membership.                                       | Local development, benchmarks, ephemeral environments where latency matters more than durability. |
+| File (pedagogical)                                               | ✅ Ready | 📁                                                                                                                                                       | Events + snapshots | Plain files (one Erlang term per line) under a configurable root dir, zero dependencies.                              | Learning/teaching runs where you want to peek at persisted state without external services.       |
+| [Mnesia](https://www.erlang.org/docs/29/apps/mnesia/mnesia.html) | ✅ Ready | <img height="50" src="https://raw.githubusercontent.com/marwin1991/profile-technology-icons/refs/heads/main/icons/erlang.png" alt="mnesia-logo">         | Events + snapshots | Single-node, transactional RAM tables with coordinator recovery.                                                      | Volatile journals on one authoritative OTP node.                                                  |
+| [PostgreSQL](https://www.postgresql.org/)                        | ✅ Ready | <img height="50" src="https://raw.githubusercontent.com/marwin1991/profile-technology-icons/refs/heads/main/icons/postgresql.png" alt="postgresql-logo"> | Events + snapshots | Transactional event batches, durable global positions, indexed event metadata, and snapshots encoded as Erlang terms. | Experiments requiring durable transactional storage and recovery across VM restarts.              |
 
 PostgreSQL retains the complete event as an Erlang term in `BYTEA` for replay,
 and exposes `aggregate_type`, `event_type`, and the recording time as indexed
@@ -698,13 +714,13 @@ rows use [erlang_wasm](https://github.com/benoitc/erlang_wasm): an AssemblyScrip
 guest would expose the domain ABI directly, while QuickJS, Lua and CPython host
 a language runtime inside the guest.
 
-| Domain runtime | Status | Icon | Capabilities | Highlights | Ideal use cases |
-| --- | --- | --- | --- | --- | --- |
-| Erlang/OTP | ✅ Ready | <img height="50" src="https://raw.githubusercontent.com/marwin1991/profile-technology-icons/refs/heads/main/icons/erlang.png" alt="erlang-logo"> | Native `es_contract_aggregate` | Direct BEAM execution; baseline contract. | Idiomatic Erlang domains and the lowest-overhead path. |
-| WASM / QuickJS | ✅ Ready | ⚡ | JSON + WASI | QuickJS interprets the supplied JavaScript guest. | Sandboxed dynamic rules and JavaScript experiments. |
-| WASM / AssemblyScript | 🛠️ Planned | 🔷 | Direct WASM domain ABI | Compiled guest; no embedded language runtime. | Comparing direct compiled plugins with hosted guests. |
-| WASM / Lua | 🛠️ Planned | 🌙 | JSON + WASI | Lua runtime hosted in the WASM guest. | Compact scripting-language experiments. |
-| WASM / CPython | 🛠️ Planned | 🐍 | JSON + WASI | CPython runtime hosted in the WASM guest; native extensions excluded. | Testing heavyweight interpreted guests and their lifecycle cost. |
+| Domain runtime        | Status     | Icon                                                                                                                                             | Capabilities                   | Highlights                                                            | Ideal use cases                                                  |
+| --------------------- | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------ | --------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| Erlang/OTP            | ✅ Ready   | <img height="50" src="https://raw.githubusercontent.com/marwin1991/profile-technology-icons/refs/heads/main/icons/erlang.png" alt="erlang-logo"> | Native `es_contract_aggregate` | Direct BEAM execution; baseline contract.                             | Idiomatic Erlang domains and the lowest-overhead path.           |
+| WASM / QuickJS        | ✅ Ready   | ⚡                                                                                                                                               | JSON + WASI                    | QuickJS interprets the supplied JavaScript guest.                     | Sandboxed dynamic rules and JavaScript experiments.              |
+| WASM / AssemblyScript | 🛠️ Planned | 🔷                                                                                                                                               | Direct WASM domain ABI         | Compiled guest; no embedded language runtime.                         | Comparing direct compiled plugins with hosted guests.            |
+| WASM / Lua            | 🛠️ Planned | 🌙                                                                                                                                               | JSON + WASI                    | Lua runtime hosted in the WASM guest.                                 | Compact scripting-language experiments.                          |
+| WASM / CPython        | 🛠️ Planned | 🐍                                                                                                                                               | JSON + WASI                    | CPython runtime hosted in the WASM guest; native extensions excluded. | Testing heavyweight interpreted guests and their lifecycle cost. |
 
 #### Passivation
 
@@ -800,11 +816,11 @@ does not prevent resolution of another identity.
 
 Configure these positive integer limits in `es_kernel` before startup:
 
-| Setting | Default | Meaning |
-| --- | ---: | --- |
-| `resolution_timeout` | 5,000 ms | One budget for lookup, activation, replay and discovery, independent of caller deadlines. |
-| `max_pending_resolutions` | 1,024 | Concurrent identities awaiting discovery. A new miss beyond this limit fails with `resolution_capacity_exceeded`. |
-| `max_waiters_per_resolution` | 1,024 | Interested callers per identity, including the first. Further callers fail with `waiter_capacity_exceeded`. |
+| Setting                      |  Default | Meaning                                                                                                           |
+| ---------------------------- | -------: | ----------------------------------------------------------------------------------------------------------------- |
+| `resolution_timeout`         | 5,000 ms | One budget for lookup, activation, replay and discovery, independent of caller deadlines.                         |
+| `max_pending_resolutions`    |    1,024 | Concurrent identities awaiting discovery. A new miss beyond this limit fails with `resolution_capacity_exceeded`. |
+| `max_waiters_per_resolution` |    1,024 | Interested callers per identity, including the first. Further callers fail with `waiter_capacity_exceeded`.       |
 
 Cache hits consume neither slot. Callers can join an existing task even
 when all identity slots are taken. These limits bound admitted work, not
@@ -855,6 +871,28 @@ flowchart LR
     classDef aggregate stroke:#222,stroke-width:1.5;
     classDef app stroke:#0b67a3,stroke-width:2;
 ```
+
+## Performance
+
+How much does a globally ordered event journal cost? How does command
+deduplication behave as history grows? What happens when independent
+aggregates publish concurrently?
+
+The project includes a reproducible benchmark suite to explore these
+questions across all four storage backends.
+
+```sh
+just bench-list
+just bench-store ets
+just bench-store-all smoke
+```
+
+- [Benchmark methodology and reproduction](bench/README.md)
+- [Recorded performance baseline](bench/BASELINE.md)
+- [Raw measurements](bench/baseline/)
+
+The backends have different durability guarantees and failure models.
+Interpret their performance in that context.
 
 ## Development
 
@@ -948,12 +986,12 @@ The browser guest is built separately with `just demo-build`.
 
 The acceptance suites exercise these physical failure boundaries:
 
-| Backend | Failure schedules |
-| --- | --- |
-| ETS | Writer death before and during insertion and before reply; table and owner loss. |
-| File | Writer and owner death before sync, after sync, around rename and before reply; pending and unresolved rename recovery. |
-| Mnesia | Death before locking, on transaction retry, after the decision and during coordinator recovery; late redo. |
-| PostgreSQL | Borrower and manager death, disconnect before and during commit, lost acknowledgement and blocked snapshot sessions. |
+| Backend    | Failure schedules                                                                                                       |
+| ---------- | ----------------------------------------------------------------------------------------------------------------------- |
+| ETS        | Writer death before and during insertion and before reply; table and owner loss.                                        |
+| File       | Writer and owner death before sync, after sync, around rename and before reply; pending and unresolved rename recovery. |
+| Mnesia     | Death before locking, on transaction retry, after the decision and during coordinator recovery; late redo.              |
+| PostgreSQL | Borrower and manager death, disconnect before and during commit, lost acknowledgement and blocked snapshot sessions.    |
 
 The same event and snapshot contract cases run on all four adapters. The
 assembly matrix also checks replay, duplicate commands and same-VM restart
